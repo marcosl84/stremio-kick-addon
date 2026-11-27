@@ -1,14 +1,16 @@
 name: Deploy to Beamup
+run-name: Deploy ${{ github.repository }} to Beamup
 
 on:
+  push:
+    branches:
+      - main
   workflow_dispatch:
-  schedule:
-    - cron: "*/30 * * * *"
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
 
     steps:
       - name: Checkout
@@ -16,32 +18,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Configure Beamup SSH key
-        env:
-          BEAMUP_SSH_PRIVATE_KEY: ${{ secrets.BEAMUP_SSH_PRIVATE_KEY }}
-        run: |
-          mkdir -p ~/.ssh
-          chmod 700 ~/.ssh
-          printf '%s\n' "$BEAMUP_SSH_PRIVATE_KEY" > ~/.ssh/beamup
-          chmod 600 ~/.ssh/beamup
-          : > ~/.ssh/known_hosts
-
-      - name: Test Beamup SSH
-        run: |
-          for attempt in $(seq 1 20); do
-            echo "Beamup SSH attempt $attempt/20"
-            if nc -zvw 10 deployer.beamup.dev 22; then
-              ssh-keyscan -T 15 deployer.beamup.dev >> ~/.ssh/known_hosts
-              exit 0
-            fi
-            sleep 30
-          done
-          echo "Beamup SSH port 22 remained unavailable"
-          exit 1
-
-      - name: Deploy
-        run: |
-          git remote remove beamup 2>/dev/null || true
-          git remote add beamup "dokku@deployer.beamup.dev:2e3d5442433b/stremio-kick-addon"
-          GIT_SSH_COMMAND="ssh -i ~/.ssh/beamup -o IdentitiesOnly=yes" \
-            git push beamup HEAD:master --force
+      - name: Deploy with official Beamup action
+        uses: Stremio/beamup-deploy-action@v1.0.1
+        with:
+          ssh_private_key: ${{ secrets.SSH_PRIVAE_KEY }}
+          beamup_host: ${{ secrets.BEAMUP_HOST }}
+          username_github: ${{ secrets.USERNAME_GITHUB }}
+          project_name: ${{ secrets.PROJECT_NAME }}
