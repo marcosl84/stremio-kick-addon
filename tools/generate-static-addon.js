@@ -61,6 +61,17 @@ async function getChannel(slug) {
   };
 }
 
+async function getChannels(slugs) {
+  return Promise.all(slugs.map(async slug => {
+    try {
+      return await getChannel(slug);
+    } catch (error) {
+      console.error(`Skip ${slug}: ${error.message}`);
+      return null;
+    }
+  }));
+}
+
 async function main() {
   fs.rmSync(DIST, { force: true, recursive: true });
   fs.mkdirSync(DIST, { recursive: true });
@@ -84,10 +95,9 @@ async function main() {
   writeJson("manifest.json", manifest);
 
   const metas = [];
-  for (const slug of SLUGS) {
-    try {
-      const channel = await getChannel(slug);
-      if (!channel) continue;
+  const channels = await getChannels(SLUGS);
+  for (const channel of channels) {
+    if (!channel) continue;
 
       const id = `kick_${channel.slug}`;
       let description = `${channel.title}\n${channel.viewers.toLocaleString("pt-BR")} espectadores`;
@@ -124,9 +134,6 @@ async function main() {
           behaviorHints: { bingeGroup: "kick-live" }
         }]
       });
-    } catch (error) {
-      console.error(`Skip ${slug}: ${error.message}`);
-    }
   }
 
   writeJson("catalog/live/kick_live.json", { metas });
