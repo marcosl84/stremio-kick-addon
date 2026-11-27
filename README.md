@@ -12,7 +12,23 @@ Versão preparada para hospedagem no Beamup/Stremio.
 - Cache simples para reduzir chamadas.
 - Health check em `/health`.
 
-## Beamup
+## GitHub Pages sem servidor
+
+O projeto pode ser publicado como addon estático no GitHub Pages, sem Beamup,
+Vercel, VPS ou proxy de vídeo.
+
+```bash
+npm run generate-static
+```
+
+O workflow [static-addon-pages.yml](.github/workflows/static-addon-pages.yml)
+gera o catálogo a cada 10 minutos e publica em GitHub Pages.
+
+Após ativar Pages no repositório como "GitHub Actions", o manifesto ficará em:
+
+```text
+https://marcosl84.github.io/stremio-kick-addon/manifest.json
+```
 
 Instale o CLI oficial:
 
