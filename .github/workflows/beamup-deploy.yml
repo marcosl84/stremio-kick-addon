@@ -1,0 +1,36 @@
+name: Deploy to Beamup
+
+on:
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure Beamup SSH key
+        env:
+          BEAMUP_SSH_PRIVATE_KEY: ${{ secrets.BEAMUP_SSH_PRIVATE_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$BEAMUP_SSH_PRIVATE_KEY" > ~/.ssh/beamup
+          chmod 600 ~/.ssh/beamup
+          ssh-keyscan -T 15 deployer.beamup.dev >> ~/.ssh/known_hosts
+
+      - name: Test Beamup SSH
+        run: |
+          nc -zvw 15 deployer.beamup.dev 22
+
+      - name: Deploy
+        run: |
+          git remote remove beamup 2>/dev/null || true
+          git remote add beamup "dokku@deployer.beamup.dev:2e3d5442433b/stremio-kick-addon"
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/beamup -o IdentitiesOnly=yes" \
+            git push beamup HEAD:master --force

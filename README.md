@@ -1,40 +1,60 @@
 # Stremio Kick Live Add-on
 
-Versão corrigida para Render/Stremio.
+Versão preparada para hospedagem no Beamup/Stremio.
 
 ## O que foi corrigido
 
 - Corrigido `Router.use() requires a middleware function but got Object`.
 - O `builder.getInterface()` agora passa por `getRouter()`.
 - Rotas padrão do Stremio ficam disponíveis em `/manifest.json`, `/catalog/...`, `/meta/...` e `/stream/...`.
-- O servidor usa `process.env.PORT` e `0.0.0.0`, compatível com Render.
+- O servidor usa `process.env.PORT` e `0.0.0.0`, compatível com Beamup.
 - Catálogo e stream consultam os endpoints utilizados pelo site da Kick.
 - Cache simples para reduzir chamadas.
 - Health check em `/health`.
 
-## Render
+## Beamup
 
-Build Command:
-npm install
+Instale o CLI oficial:
 
-Start Command:
-npm start
+```bash
+npm install -g beamup-cli
+```
 
-Não é necessário definir PORT manualmente no Render.
+Configure o servidor e faça o deploy a partir da raiz do projeto:
+
+```bash
+beamup config deployer.beamup.dev marcosl84
+beamup init stremio-kick-addon
+beamup deploy
+```
+
+O Beamup gera uma URL similar a:
+
+```text
+https://<slug>.beamup.dev/manifest.json
+```
+
+Alternativamente, após configurar o remote exibido pelo CLI:
+
+```bash
+git push beamup master
+```
+
+Não é necessário definir `PORT` manualmente. Beamup fornece essa variável automaticamente.
 
 ## Depois do deploy
 
 Teste:
 
-https://SEU-SERVICO.onrender.com/health
+https://SEU-SERVICO.beamup.dev/health
 
 e:
 
-https://SEU-SERVICO.onrender.com/manifest.json
+https://SEU-SERVICO.beamup.dev/manifest.json
 
 Depois adicione no Stremio:
 
-https://SEU-SERVICO.onrender.com/manifest.json
+https://SEU-SERVICO.beamup.dev/manifest.json
 
 ## Observação
 

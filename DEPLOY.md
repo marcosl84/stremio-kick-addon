@@ -2,6 +2,36 @@
 
 ## 📌 Escolha sua Plataforma
 
+### ⭐ BEAMUP (RECOMENDADO - Hosting oficial para addons Stremio)
+
+Beamup é um PaaS baseado em Dokku mantido pela comunidade do Stremio.
+
+Pré-requisitos:
+- Conta no GitHub
+- Chave SSH adicionada ao GitHub
+- Node.js instalado
+
+Instalação e configuração:
+
+```bash
+npm install -g beamup-cli
+beamup config deployer.beamup.dev marcosl84
+beamup init stremio-kick-addon
+beamup deploy
+```
+
+Verifique o status e os logs:
+
+```bash
+beamup logs
+```
+
+URL esperada:
+
+```text
+https://SEU-SERVICO.beamup.dev/manifest.json
+```
+
 ### ⭐ RENDER (RECOMENDADO - Melhor para este projeto)
 
 **Por que Render?**
