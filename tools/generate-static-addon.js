@@ -238,7 +238,81 @@ async function getTwitchLiveChannels() {
   return channels.filter(Boolean).sort((a, b) => b.viewers - a.viewers);
 }
 
-function writeChannel(channels) {
+function parseHlsVariants(body, playbackUrl) {
+    const lines = body.replace(/\r/g, "").split("\n");
+    const variants = [];
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (!line.startsWith("#EXT-X-STREAM-INF")) continue;
+
+      let uriIndex = i + 1;
+      while (uriIndex < lines.length && !lines[uriIndex].trim()) uriIndex++;
+      const uri = String(lines[uriIndex] || "").trim();
+      if (!uri || uri.startsWith("#")) continue;
+
+      const resolutionMatch = line.match(/RESOLUTION=(\d+)x(\d+)/i);
+      const frameMatch = line.match(/FRAME-RATE=([0-9.]+)/i);
+      const bandwidthMatch = line.match(/BANDWIDTH=(\d+)/i);
+      if (!resolutionMatch) continue;
+
+      const width = Number(resolutionMatch[1]);
+      const height = Number(resolutionMatch[2]);
+      const frameRate = frameMatch ? Math.round(Number(frameMatch[1])) : 0;
+      const bandwidth = bandwidthMatch ? Number(bandwidthMatch[1]) : 0;
+
+      let label;
+      if (height >= 2160) label = "4K";
+      else if (height >= 1440) label = "1440p";
+      else if (height >= 1080) label = "1080p";
+      else if (height >= 720) label = "720p";
+      else if (height >= 480) label = "480p";
+      else if (height >= 360) label = "360p";
+      else if (height >= 240) label = "240p";
+      else label = `${height}p`;
+
+      const variantUrl = new URL(uri, playbackUrl).toString();
+      variants.push({
+        label,
+        height,
+        width,
+        frameRate,
+        bandwidth,
+        url: variantUrl
+      });
+      i = uriIndex;
+    }
+
+    return variants
+      .filter((variant, index, all) =>
+        all.findIndex(item =>
+          item.label === variant.label &&
+          item.frameRate === variant.frameRate
+        ) === index
+      )
+      .sort((a, b) => b.height - a.height || b.frameRate - a.frameRate);
+}
+
+async function resolveHlsVariants(playbackUrl) {
+  if (!playbackUrl) return [];
+
+  try {
+    const response = await fetch(playbackUrl, {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (compatible; Stremio-Static/1.0)",
+        "Accept": "*/*"
+      },
+      signal: AbortSignal.timeout(12000)
+    });
+    if (!response.ok) return [];
+    return parseHlsVariants(await response.text(), playbackUrl);
+  } catch (error) {
+    console.error(`HLS variants unavailable: ${error.message}`);
+    return [];
+  }
+}
+
+async function writeChannel(channels) {
   const metas = [];
   for (const channel of channels) {
     const id = `${channel.platform}_${channel.slug}`;
@@ -268,14 +342,29 @@ function writeChannel(channels) {
         description
       }
     });
-    writeJson(`stream/live/${id}.json`, {
-      streams: [{
-        url: channel.playbackUrl,
-        name: channel.platform === "twitch" ? "Twitch" : "Kick",
-        title: `${channel.category || "Ao vivo"} · ${channel.viewers.toLocaleString("pt-BR")} espectadores`,
-        behaviorHints: { bingeGroup: `${channel.platform}-live` }
-      }]
+    const platformName = channel.platform === "twitch" ? "Twitch" : "Kick";
+    const title = `${channel.category || "Ao vivo"} · ${channel.viewers.toLocaleString("pt-BR")} espectadores`;
+    const variants = await resolveHlsVariants(channel.playbackUrl);
+    const streams = [];
+
+    streams.push({
+      url: channel.playbackUrl,
+      name: `${platformName} - Automático`,
+      title,
+      behaviorHints: { bingeGroup: `${channel.platform}-live` }
     });
+
+    for (const variant of variants) {
+      const frameLabel = variant.frameRate ? ` ${variant.frameRate}fps` : "";
+      streams.push({
+        url: variant.url,
+        name: `${platformName} - ${variant.label}${frameLabel}`,
+        title,
+        behaviorHints: { bingeGroup: `${channel.platform}-live-${variant.height}` }
+      });
+    }
+
+    writeJson(`stream/live/${id}.json`, { streams });
   }
   return metas;
 }
@@ -318,8 +407,8 @@ async function main() {
     })
   ]);
 
-  const kickMetas = writeChannel(kickChannels);
-  const twitchMetas = writeChannel(twitchChannels);
+  const kickMetas = await writeChannel(kickChannels);
+  const twitchMetas = await writeChannel(twitchChannels);
   writeJson("catalog/live/kick_live.json", { metas: kickMetas });
   writeJson("catalog/live/twitch_live.json", { metas: twitchMetas });
 
@@ -363,7 +452,11 @@ async function main() {
   console.log(`Generated ${kickMetas.length} Kick and ${twitchMetas.length} Twitch BR live channels`);
 }
 
-main().catch(error => {
-  console.error(error);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch(error => {
+    console.error(error);
+    process.exit(1);
+  });
+}
+
+module.exports = { parseHlsVariants };
