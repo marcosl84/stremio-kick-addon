@@ -58,10 +58,23 @@ async function fetchJson(url, options = {}) {
 }
 
 async function getKickChannel(slug) {
+  let signedPlaybackUrl = "";
+  try {
+    const livePayload = await fetchJson(
+      `https://kick.com/api/v2/channels/${encodeURIComponent(slug)}/livestream`
+    );
+    signedPlaybackUrl = livePayload?.data?.playback_url ||
+      livePayload?.playback_url ||
+      "";
+  } catch (error) {
+    console.error(`Kick livestream fallback ${slug}: ${error.message}`);
+  }
+
   const payload = await fetchJson(`https://kick.com/api/v2/channels/${encodeURIComponent(slug)}`);
   const channel = payload?.data || payload;
   const livestream = channel?.livestream;
-  if (!livestream || !channel?.playback_url) return null;
+  const playbackUrl = signedPlaybackUrl || channel?.playback_url;
+  if (!livestream || !playbackUrl) return null;
 
   const user = channel.user || {};
   const avatar = user.profile_pic || user.profilepic || "";
@@ -83,8 +96,23 @@ async function getKickChannel(slug) {
     category,
     poster: thumbnail || avatar,
     avatar,
-    playbackUrl: channel.playback_url
+    playbackUrl
   };
+}
+
+async function resolveKickSignedPlayback(channel) {
+  try {
+    const livePayload = await fetchJson(
+      `https://kick.com/api/v2/channels/${encodeURIComponent(channel.slug)}/livestream`
+    );
+    const signedPlaybackUrl = livePayload?.data?.playback_url ||
+      livePayload?.playback_url ||
+      "";
+    if (signedPlaybackUrl) return { ...channel, playbackUrl: signedPlaybackUrl };
+  } catch (error) {
+    console.error(`Kick signed playback ${channel.slug}: ${error.message}`);
+  }
+  return channel;
 }
 
 function isPortuguese(value) {
@@ -142,7 +170,10 @@ async function getKickLiveChannels() {
     if (channel) channels.set(channel.slug, channel);
   }
 
-  return [...channels.values()].sort((a, b) => b.viewers - a.viewers);
+  const resolved = await Promise.all(
+    [...channels.values()].map(resolveKickSignedPlayback)
+  );
+  return resolved.sort((a, b) => b.viewers - a.viewers);
 }
 
 async function getTwitchPlayback(login) {
