@@ -6,6 +6,8 @@
   "scripts": {
     "start": "node index.js",
     "dev": "nodemon index.js",
+    "dev:worker": "wrangler dev",
+    "deploy:worker": "wrangler deploy",
     "test": "node --test test/*.test.js",
     "generate-static": "node tools/generate-static-addon.js"
   },
@@ -17,7 +19,8 @@
     "stremio-addon-sdk": "^1.4.0"
   },
   "devDependencies": {
-    "nodemon": "^3.0.0"
+    "nodemon": "^3.0.0",
+    "wrangler": "^4.169.0"
   },
   "engines": {
     "node": ">=18"

@@ -22,6 +22,11 @@ const TWITCH_SLUGS_BR = [
   "felps", "loud_mavi", "loud_voltan", "ttv_loud", "nobru"
 ];
 
+const KICK_DISCOVERY_PAGES = 30;
+const TWITCH_DISCOVERY_TAGS = ["pt", "portuguese", "br", "brasil", "brazil"];
+const DISCOVERY_CONCURRENCY = 8;
+const HLS_CONCURRENCY = 12;
+
 function cleanSlug(value) {
   return String(value || "")
     .trim()
@@ -42,8 +47,8 @@ function writeJson(relativePath, value) {
   fs.writeFileSync(filePath, JSON.stringify(value, null, 2));
 }
 
-async function fetchJson(url, options = {}) {
-  const response = await fetch(url, {
+async function fetchJson(url, options = {}, fetchImpl = fetch) {
+  const response = await fetchImpl(url, {
     ...options,
     headers: {
       "User-Agent": "Mozilla/5.0 (compatible; Stremio-Static/1.0)",
@@ -57,11 +62,28 @@ async function fetchJson(url, options = {}) {
   return response.json();
 }
 
-async function getKickChannel(slug) {
+async function mapWithConcurrency(items, limit, fn) {
+  const results = new Array(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(limit, items.length);
+
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (nextIndex < items.length) {
+      const index = nextIndex++;
+      results[index] = await fn(items[index], index);
+    }
+  }));
+
+  return results;
+}
+
+async function getKickChannel(slug, fetchImpl = fetch) {
   let signedPlaybackUrl = "";
   try {
     const livePayload = await fetchJson(
-      `https://kick.com/api/v2/channels/${encodeURIComponent(slug)}/livestream`
+      `https://kick.com/api/v2/channels/${encodeURIComponent(slug)}/livestream`,
+      {},
+      fetchImpl
     );
     signedPlaybackUrl = livePayload?.data?.playback_url ||
       livePayload?.playback_url ||
@@ -70,7 +92,11 @@ async function getKickChannel(slug) {
     console.error(`Kick livestream fallback ${slug}: ${error.message}`);
   }
 
-  const payload = await fetchJson(`https://kick.com/api/v2/channels/${encodeURIComponent(slug)}`);
+  const payload = await fetchJson(
+    `https://kick.com/api/v2/channels/${encodeURIComponent(slug)}`,
+    {},
+    fetchImpl
+  );
   const channel = payload?.data || payload;
   const livestream = channel?.livestream;
   const playbackUrl = signedPlaybackUrl || channel?.playback_url;
@@ -100,10 +126,12 @@ async function getKickChannel(slug) {
   };
 }
 
-async function resolveKickSignedPlayback(channel) {
+async function resolveKickSignedPlayback(channel, fetchImpl = fetch) {
   try {
     const livePayload = await fetchJson(
-      `https://kick.com/api/v2/channels/${encodeURIComponent(channel.slug)}/livestream`
+      `https://kick.com/api/v2/channels/${encodeURIComponent(channel.slug)}/livestream`,
+      {},
+      fetchImpl
     );
     const signedPlaybackUrl = livePayload?.data?.playback_url ||
       livePayload?.playback_url ||
@@ -122,61 +150,87 @@ function isPortuguese(value) {
     language === "pt";
 }
 
-async function getKickLiveChannels() {
+async function getKickLiveChannels(fetchImpl = fetch) {
   const channels = new Map();
-
-  for (let page = 1; page <= 5; page++) {
-    try {
-      const payload = await fetchJson(
-        `https://kick.com/stream/livestreams/en?page=${page}&limit=24&sort=desc`
-      );
-      const items = payload?.data || payload?.livestreams || payload;
-      if (!Array.isArray(items) || items.length === 0) break;
-
-      for (const item of items) {
-        if (!isPortuguese(item.language)) continue;
-        const channel = item.channel || {};
-        const slug = cleanSlug(channel.slug || channel.user?.username || item.slug);
-        if (!slug || !channel.playback_url) continue;
-
-        channels.set(slug, {
-          platform: "kick",
-          slug,
-          name: channel.user?.username || channel.name || slug,
-          title: item.session_title || "Ao vivo",
-          viewers: item.viewer_count || item.viewers || 0,
-          category: item.category?.name || item.categories?.[0]?.name || "",
-          poster: item.thumbnail?.src || channel.banner || channel.user?.profile_pic || "",
-          avatar: channel.user?.profile_pic || channel.user?.profilepic || "",
-          playbackUrl: channel.playback_url
-        });
+  const pages = await mapWithConcurrency(
+    Array.from({ length: KICK_DISCOVERY_PAGES }, (_, index) => index + 1),
+    DISCOVERY_CONCURRENCY,
+    async page => {
+      try {
+        const payload = await fetchJson(
+          `https://kick.com/stream/livestreams/en?page=${page}&limit=24&sort=desc`,
+          {},
+          fetchImpl
+        );
+        const items = payload?.data || payload?.livestreams || payload;
+        return Array.isArray(items) ? items : [];
+      } catch (error) {
+        console.error(`Skip Kick page ${page}: ${error.message}`);
+        return [];
       }
-    } catch (error) {
-      console.error(`Skip Kick page ${page}: ${error.message}`);
-      break;
+    }
+  );
+
+  for (const items of pages) {
+    for (const item of items) {
+      if (!isPortuguese(item.language)) continue;
+      const channel = item.channel || {};
+      const slug = cleanSlug(channel.slug || channel.user?.username || item.slug);
+      if (!slug || !channel.playback_url) continue;
+
+      channels.set(slug, {
+        platform: "kick",
+        slug,
+        name: channel.user?.username || channel.name || slug,
+        title: item.session_title || "Ao vivo",
+        viewers: item.viewer_count || item.viewers || 0,
+        category: item.category?.name || item.categories?.[0]?.name || "",
+        poster: item.thumbnail?.src || channel.banner || channel.user?.profile_pic || "",
+        avatar: channel.user?.profile_pic || channel.user?.profilepic || "",
+        playbackUrl: channel.playback_url
+      });
     }
   }
 
-  const fixed = await Promise.all(KICK_SLUGS_BR.map(async slug => {
+  const fixed = await mapWithConcurrency(KICK_SLUGS_BR, DISCOVERY_CONCURRENCY, async slug => {
     try {
-      return await getKickChannel(slug);
+      return await getKickChannel(slug, fetchImpl);
     } catch (error) {
       console.error(`Skip Kick ${slug}: ${error.message}`);
       return null;
     }
-  }));
+  });
 
   for (const channel of fixed) {
     if (channel) channels.set(channel.slug, channel);
   }
 
-  const resolved = await Promise.all(
-    [...channels.values()].map(resolveKickSignedPlayback)
+  const resolved = await mapWithConcurrency(
+    [...channels.values()],
+    DISCOVERY_CONCURRENCY,
+    channel => resolveKickSignedPlayback(channel, fetchImpl)
   );
   return resolved.sort((a, b) => b.viewers - a.viewers);
 }
 
-async function getTwitchPlayback(login) {
+function normalizeTwitchStream(stream) {
+  const channel = stream?.broadcaster;
+  const login = cleanSlug(channel?.login);
+  if (!login || String(stream?.language || "").toUpperCase() !== "PT") return null;
+
+  return {
+    platform: "twitch",
+    slug: login,
+    name: channel.displayName || login,
+    title: stream.title || "Ao vivo",
+    viewers: Number(stream.viewersCount || 0),
+    category: stream.game?.name || "",
+    poster: channel.profileImageURL || "",
+    avatar: channel.profileImageURL || ""
+  };
+}
+
+async function getTwitchPlayback(login, fetchImpl = fetch) {
   const payload = await fetchJson("https://gql.twitch.tv/gql", {
     method: "POST",
     headers: TWITCH_HEADERS,
@@ -184,7 +238,7 @@ async function getTwitchPlayback(login) {
       query: "query($login:String!){streamPlaybackAccessToken(channelName:$login,params:{platform:\"web\",playerBackend:\"mediaplayer\",playerType:\"site\"}){value signature}}",
       variables: { login }
     })
-  });
+  }, fetchImpl);
   const token = payload?.data?.streamPlaybackAccessToken;
   if (!token) return null;
 
@@ -200,8 +254,36 @@ async function getTwitchPlayback(login) {
   return `https://usher.ttvnw.net/api/channel/hls/${encodeURIComponent(login)}.m3u8?${params}`;
 }
 
-async function getTwitchLiveChannels() {
-  const channels = await Promise.all(TWITCH_SLUGS_BR.map(async login => {
+async function getTwitchLiveChannels(fetchImpl = fetch) {
+  const candidates = new Map();
+  const discovered = await mapWithConcurrency(
+    TWITCH_DISCOVERY_TAGS,
+    DISCOVERY_CONCURRENCY,
+    async tag => {
+      const query = `query{streams(first:30,options:{sort:VIEWER_COUNT,freeformTags:["${tag}"]}){edges{node{language title viewersCount broadcaster{login displayName profileImageURL(width:300)} game{name}}}}}`;
+      try {
+        const payload = await fetchJson("https://gql.twitch.tv/gql", {
+          method: "POST",
+          headers: TWITCH_HEADERS,
+          body: JSON.stringify({ query })
+        }, fetchImpl);
+        if (payload?.errors?.length) throw new Error(payload.errors[0].message);
+        return (payload?.data?.streams?.edges || [])
+          .map(edge => normalizeTwitchStream(edge.node))
+          .filter(Boolean);
+      } catch (error) {
+        console.error(`Twitch discovery tag ${tag}: ${error.message}`);
+        return [];
+      }
+    }
+  );
+
+  for (const channel of discovered.flat()) {
+    candidates.set(channel.slug, channel);
+  }
+
+  const missingPinned = TWITCH_SLUGS_BR.filter(login => !candidates.has(login));
+  const pinned = await mapWithConcurrency(missingPinned, DISCOVERY_CONCURRENCY, async login => {
     try {
       const payload = await fetchJson("https://gql.twitch.tv/gql", {
         method: "POST",
@@ -210,13 +292,10 @@ async function getTwitchLiveChannels() {
           query: "query($login:String!){user(login:$login){displayName login profileImageURL(width:300) stream{title viewersCount game{name}}}}",
           variables: { login }
         })
-      });
+      }, fetchImpl);
       const channel = payload?.data?.user;
       const stream = channel?.stream;
       if (!channel || !stream) return null;
-
-      const playbackUrl = await getTwitchPlayback(login);
-      if (!playbackUrl) return null;
 
       return {
         platform: "twitch",
@@ -226,14 +305,31 @@ async function getTwitchLiveChannels() {
         viewers: stream.viewersCount || 0,
         category: stream.game?.name || "",
         poster: channel.profileImageURL || "",
-        avatar: channel.profileImageURL || "",
-        playbackUrl
+        avatar: channel.profileImageURL || ""
       };
     } catch (error) {
       console.error(`Skip Twitch ${login}: ${error.message}`);
       return null;
     }
-  }));
+  });
+
+  for (const channel of pinned) {
+    if (channel) candidates.set(channel.slug, channel);
+  }
+
+  const channels = await mapWithConcurrency(
+    [...candidates.values()],
+    DISCOVERY_CONCURRENCY,
+    async channel => {
+      try {
+        const playbackUrl = await getTwitchPlayback(channel.slug, fetchImpl);
+        return playbackUrl ? { ...channel, playbackUrl } : null;
+      } catch (error) {
+        console.error(`Skip Twitch playback ${channel.slug}: ${error.message}`);
+        return null;
+      }
+    }
+  );
 
   return channels.filter(Boolean).sort((a, b) => b.viewers - a.viewers);
 }
@@ -314,7 +410,13 @@ async function resolveHlsVariants(playbackUrl) {
 
 async function writeChannel(channels) {
   const metas = [];
-  for (const channel of channels) {
+  const variants = await mapWithConcurrency(
+    channels,
+    HLS_CONCURRENCY,
+    channel => resolveHlsVariants(channel.playbackUrl)
+  );
+
+  for (const [index, channel] of channels.entries()) {
     const id = `${channel.platform}_${channel.slug}`;
     let description = `${channel.title}\n${channel.viewers.toLocaleString("pt-BR")} espectadores`;
     if (channel.category) description += ` · ${channel.category}`;
@@ -344,7 +446,6 @@ async function writeChannel(channels) {
     });
     const platformName = channel.platform === "twitch" ? "Twitch" : "Kick";
     const title = `${channel.category || "Ao vivo"} · ${channel.viewers.toLocaleString("pt-BR")} espectadores`;
-    const variants = await resolveHlsVariants(channel.playbackUrl);
     const streams = [];
 
     streams.push({
@@ -354,7 +455,7 @@ async function writeChannel(channels) {
       behaviorHints: { bingeGroup: `${channel.platform}-live` }
     });
 
-    for (const variant of variants) {
+    for (const variant of variants[index]) {
       const frameLabel = variant.frameRate ? ` ${variant.frameRate}fps` : "";
       streams.push({
         url: variant.url,
@@ -459,4 +560,9 @@ if (require.main === module) {
   });
 }
 
-module.exports = { parseHlsVariants };
+module.exports = {
+  getKickLiveChannels,
+  getTwitchLiveChannels,
+  normalizeTwitchStream,
+  parseHlsVariants
+};

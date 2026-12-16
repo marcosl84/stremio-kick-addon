@@ -1,77 +1,61 @@
-# Stremio Kick Live Add-on
+# Stremio Kick Add-on
 
-Versão preparada para hospedagem no Beamup/Stremio.
+Addon Stremio para lives brasileiras da Kick e Twitch.
 
-## O que foi corrigido
+## Deploy dinâmico gratuito
 
-- Corrigido `Router.use() requires a middleware function but got Object`.
-- O `builder.getInterface()` agora passa por `getRouter()`.
-- Rotas padrão do Stremio ficam disponíveis em `/manifest.json`, `/catalog/...`, `/meta/...` e `/stream/...`.
-- O servidor usa `process.env.PORT` e `0.0.0.0`, compatível com Beamup.
-- Catálogo e stream consultam os endpoints utilizados pelo site da Kick.
-- Cache simples para reduzir chamadas.
-- Health check em `/health`.
+O Worker da Cloudflare renova o link assinado da Kick quando o Stremio solicita
+um stream. Catálogos e metadados continuam hospedados estaticamente no GitHub
+Pages; o Worker não retransmite vídeo.
 
-## GitHub Pages sem servidor
+1. Abra **Workers & Pages** no painel Cloudflare e escolha **Create application**.
+2. Selecione **GitHub**, conecte este repositório e a branch `main`.
+3. Configure o nome do Worker como `stremio-kick-addon`, igual ao `name` em
+   [wrangler.toml](./wrangler.toml).
+4. Configure o comando de deploy como `npm run deploy:worker` e faça o deploy.
+5. Ative `workers.dev` nas configurações do Worker.
 
-O projeto pode ser publicado como addon estático no GitHub Pages, sem Beamup,
-Vercel, VPS ou proxy de vídeo.
+Depois, use o endereço `workers.dev` fornecido no painel:
 
-```bash
-npm run generate-static
+```text
+https://<nome-da-conta>.workers.dev/manifest.json
 ```
 
-O workflow [static-addon-pages.yml](.github/workflows/static-addon-pages.yml)
-gera o catálogo a cada 10 minutos e publica em GitHub Pages.
+Esse é o manifesto a instalar no Stremio. O endereço `github.io` continua sendo
+usado internamente para catálogos e metadados.
 
-Após ativar Pages no repositório como "GitHub Actions", o manifesto ficará em:
+Para verificar o serviço, abra `/health` no endereço do Worker. Uma solicitação
+de stream Kick, por exemplo `/stream/live/kick_brkk.json`, busca um token novo e
+responde `Cache-Control: no-store`; canais offline retornam uma lista vazia.
+As qualidades disponíveis são detectadas da playlist HLS atual.
+
+## Desenvolvimento local
+
+```bash
+npm install
+npm test
+npm run dev:worker
+```
+
+O Worker usa `wrangler.toml` e não precisa de segredos ou variáveis de ambiente.
+O plano gratuito da Cloudflare tem cotas de uso; consulte a [página de preços do
+Workers](https://developers.cloudflare.com/workers/platform/pricing/).
+
+## Catálogos estáticos
+
+O GitHub Actions publica catálogos, busca e metadados no GitHub Pages:
 
 ```text
 https://marcosl84.github.io/stremio-kick-addon/manifest.json
 ```
 
-Instale o CLI oficial:
+O catálogo combina descoberta de lives em português na Kick, resultados
+portugueses marcados na Twitch e canais brasileiros conhecidos. A atualização
+é agendada a cada cinco minutos; o tempo efetivo também depende da fila do
+GitHub Actions. Instale o manifesto `workers.dev` para evitar que o cache de
+dez minutos do GitHub Pages atrase a exibição; o Worker solicita os arquivos
+com cache-busting e os entrega sem cache.
 
-```bash
-npm install -g beamup-cli
-```
-
-Configure o servidor e faça o deploy a partir da raiz do projeto:
-
-```bash
-beamup config deployer.beamup.dev marcosl84
-beamup init stremio-kick-addon
-beamup deploy
-```
-
-O Beamup gera uma URL similar a:
-
-```text
-https://<slug>.beamup.dev/manifest.json
-```
-
-Alternativamente, após configurar o remote exibido pelo CLI:
-
-```bash
-git push beamup master
-```
-
-Não é necessário definir `PORT` manualmente. Beamup fornece essa variável automaticamente.
-
-## Depois do deploy
-
-Teste:
-
-https://SEU-SERVICO.beamup.dev/health
-
-e:
-
-https://SEU-SERVICO.beamup.dev/manifest.json
-
-Depois adicione no Stremio:
-
-https://SEU-SERVICO.beamup.dev/manifest.json
-
-## Observação
-
-A obtenção do playback HLS depende dos endpoints públicos/website da Kick. A API oficial de desenvolvedor da Kick possui endpoints públicos, mas alguns recursos exigem OAuth. Se a Kick alterar os endpoints do player, o módulo `src/kickApi.js` precisará ser atualizado.
+Esse manifesto estático pode ser usado como alternativa, mas os links de
+reprodução da Kick expiram. Para streams Kick, instale o manifesto `workers.dev`
+acima.

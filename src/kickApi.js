@@ -5,6 +5,7 @@ const API = `${BASE}/api/v2`;
 const TTL = Number(process.env.CACHE_DURATION || 60) * 1000;
 const EMPTY_TTL = Number(process.env.CACHE_EMPTY_DURATION || 8) * 1000;
 const MAX = Number(process.env.MAX_RESULTS || 40);
+const MAX_LIVE = Number(process.env.MAX_LIVE_RESULTS || 100);
 const VOD_CHANNELS = Number(process.env.VOD_CHANNELS || 8);
 const LIVE_LANG = process.env.KICK_LANG || "pt";
 const FALLBACK_LIVE_SLUGS = String(process.env.KICK_FALLBACK_LIVE_SLUGS || "baianotv,gaules,casimito,alanzoka,nobru,coringa,fpsn1,flowgames,neymarjr,ronaldinho,xqc,adinross,amouranth,trainwreckstv,westcol,elmariana,rivers_gg,ibai,rubius,auronplay")
@@ -52,6 +53,28 @@ const cache = new Map();
 
 function unique(items) {
   return Array.from(new Set(items));
+}
+
+function isPortugueseLanguage(value) {
+  const language = String(value || "").trim().toLowerCase();
+  return language === "pt" ||
+    language === "pt-br" ||
+    language.includes("portugu");
+}
+
+async function mapWithConcurrency(items, limit, fn) {
+  const results = new Array(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(limit, items.length);
+
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (nextIndex < items.length) {
+      const index = nextIndex++;
+      results[index] = await fn(items[index], index);
+    }
+  }));
+
+  return results;
 }
 
 async function listLiveByFallbackSlugs(search = "") {
@@ -278,27 +301,27 @@ async function getVods(search) {
 async function getLiveStreams(search, lang = LIVE_LANG) {
   return cached(`live:${lang}:${search || ""}`, async () => {
     const url = `${BASE}/stream/livestreams/en`;
-    const pages = lang === "pt" ? 4 : 2;
-    const allItems = [];
-
-    for (let page = 1; page <= pages; page++) {
-      try {
-        const r = await http.get(url, {
-          timeout: LIVE_LIST_TIMEOUT,
-          params: { page, limit: 24, sort: "desc" },
-          headers: { "Accept": "application/json, text/plain, */*" }
-        });
-        const raw = r.data?.data || r.data?.livestreams || r.data;
-        const list = Array.isArray(raw) ? raw : [];
-        if (list.length === 0) break;
-        allItems.push(...list);
-      } catch (err) {
-        console.error("getLiveStreams page error:", page, err.message);
-        break;
+    const pageCount = lang === "pt" ? 30 : 2;
+    const pages = await mapWithConcurrency(
+      Array.from({ length: pageCount }, (_, index) => index + 1),
+      4,
+      async page => {
+        try {
+          const r = await http.get(url, {
+            timeout: LIVE_LIST_TIMEOUT,
+            params: { page, limit: 24, sort: "desc" },
+            headers: { "Accept": "application/json, text/plain, */*" }
+          });
+          const raw = r.data?.data || r.data?.livestreams || r.data;
+          return Array.isArray(raw) ? raw : [];
+        } catch (err) {
+          console.error("getLiveStreams page error:", page, err.message);
+          return [];
+        }
       }
-    }
+    );
 
-    let result = allItems.map(x => {
+    let result = pages.flat().map(x => {
       const c = normalizeChannel(x.channel || x, true);
       if (!c) return null;
       c.title = x.session_title || x.stream_title || c.title;
@@ -309,7 +332,7 @@ async function getLiveStreams(search, lang = LIVE_LANG) {
       if (!c.avatar && x.channel?.user?.profilepic) c.avatar = x.channel.user.profilepic;
       if (!c.banner && x.channel?.banner) c.banner = x.channel.banner;
       return c;
-    }).filter(Boolean);
+    }).filter(c => c && (lang !== "pt" || isPortugueseLanguage(c.language)));
 
     if (search) {
       const q = search.toLowerCase();
@@ -331,7 +354,7 @@ async function getLiveStreams(search, lang = LIVE_LANG) {
       if (fallback.length > 0) return fallback;
     }
 
-    return result.slice(0, MAX);
+    return result.slice(0, lang === "pt" ? MAX_LIVE : MAX);
   });
 }
 
@@ -468,5 +491,6 @@ module.exports = {
   resolveMediaSource,
   mergePriorityChannels,
   normalizeChannel,
-  normalizeVod
+  normalizeVod,
+  isPortugueseLanguage
 };
