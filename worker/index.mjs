@@ -21,10 +21,13 @@ const CINEFY_PLATFORM_QUERY =
   "platform=web&platformLang=pt-BR&platformTimeZone=America%2FSao_Paulo" +
   "&screenWidth=1440&screenHeight=1200";
 // Sessão obtida por login automático, só em memória do isolate (nunca em código/log).
-let cinefySession = { token: "", at: 0, validatedAt: 0, me: null };
+// sessionId é o identificador gerado no login e guardado junto ao token para
+// eventual reuso nas chamadas autenticadas (só memória; nunca header/cookie/log).
+let cinefySession = { token: "", sessionId: "", at: 0, validatedAt: 0, me: null };
 let cinefyLoginCooldownUntil = 0;
-// Diagnóstico seguro da última tentativa de login (sem email/senha/token).
-let cinefyLoginAttempt = { status: null, error: null, validation: null, endpoint: null, at: null };
+// Diagnóstico seguro da última tentativa de login (sem email/senha/token;
+// fields traz só os NOMES dos campos enviados, sem valores).
+let cinefyLoginAttempt = { status: null, error: null, validation: null, endpoint: null, fields: null, at: null };
 // Cache curto em memória do isolate; nunca guarda o token, só respostas públicas já normalizadas.
 const cinefyCache = new Map();
 const KICK_HEADERS = {
@@ -338,6 +341,7 @@ async function cinefyLoginAttemptOnce(path, body, secrets, fetchImpl) {
       (response.ok ? "login ok sem token na resposta" : `HTTP ${response.status}`)),
     validation: token ? null : safeValidationDetails(payload, secrets),
     endpoint: `POST ${path}`,
+    fields: Object.keys(body || {}),
     at: new Date().toISOString()
   };
   return { token, status: response.status };
@@ -348,28 +352,44 @@ async function cinefyLogin(env, fetchImpl) {
   const secrets = [email, password];
   try {
     const loginPath = `${CINEFY_LOGIN_PATH}?${CINEFY_PLATFORM_QUERY}`;
+    // A API exige um campo session (identificador de sessão/dispositivo
+    // gerado pelo cliente): teste real retornou 422 com validation fields
+    // ["email","session"] sem ele. Um session id novo por tentativa.
+    let sessionId = crypto.randomUUID();
     let result = await cinefyLoginAttemptOnce(
-      loginPath, { email, password, ...CINEFY_PLATFORM_FIELDS }, secrets, fetchImpl);
-    // No máximo UMA variação, só em 400/404/422: 404 sugere rota v1;
-    // 400/422 (validação) sugere campo username em vez de email. Nunca em
-    // 401/403 (credencial), para não multiplicar tentativas contra a conta.
+      loginPath, { email, password, session: sessionId, ...CINEFY_PLATFORM_FIELDS },
+      secrets, fetchImpl);
+    // No máximo UMA variação (2 tentativas/requisição), nunca em 401/403
+    // (credencial), para não multiplicar tentativas contra a conta:
+    // 404 sugere rota v1; 422 sugere session como objeto {id} em vez de
+    // string; 400 sugere campo username em vez de email.
     if (!result.token && result.status === 404) {
+      sessionId = crypto.randomUUID();
       result = await cinefyLoginAttemptOnce(
         `/v1/auth/login?${CINEFY_PLATFORM_QUERY}`,
-        { email, password, ...CINEFY_PLATFORM_FIELDS }, secrets, fetchImpl);
-    } else if (!result.token && (result.status === 400 || result.status === 422)) {
+        { email, password, session: sessionId, ...CINEFY_PLATFORM_FIELDS },
+        secrets, fetchImpl);
+    } else if (!result.token && result.status === 422) {
+      sessionId = crypto.randomUUID();
       result = await cinefyLoginAttemptOnce(
-        loginPath, { username: email, password, ...CINEFY_PLATFORM_FIELDS },
+        loginPath,
+        { email, password, session: { id: sessionId }, ...CINEFY_PLATFORM_FIELDS },
+        secrets, fetchImpl);
+    } else if (!result.token && result.status === 400) {
+      sessionId = crypto.randomUUID();
+      result = await cinefyLoginAttemptOnce(
+        loginPath,
+        { username: email, password, session: sessionId, ...CINEFY_PLATFORM_FIELDS },
         secrets, fetchImpl);
     }
     if (!result.token) throw new Error(`Cinefy login returned HTTP ${result.status}`);
-    cinefySession = { token: result.token, at: Date.now(), validatedAt: 0, me: null };
+    cinefySession = { token: result.token, sessionId, at: Date.now(), validatedAt: 0, me: null };
     return result.token;
   } catch (error) {
     if (!cinefyLoginAttempt.at ||
         Date.now() - Date.parse(cinefyLoginAttempt.at) > 60_000) {
       cinefyLoginAttempt = { status: null, error: "falha de rede no login",
-        validation: null, endpoint: `POST ${CINEFY_LOGIN_PATH}`,
+        validation: null, endpoint: `POST ${CINEFY_LOGIN_PATH}`, fields: null,
         at: new Date().toISOString() };
     }
     cinefyLoginCooldownUntil = Date.now() + CINEFY_LOGIN_COOLDOWN_MS;
@@ -396,13 +416,15 @@ async function ensureCinefySession(env, fetchImpl) {
     }
     try {
       const me = await fetchCinefyJson(CINEFY_VALIDATE_PATH, candidate, fetchImpl);
-      cinefySession = { token: candidate, at: cinefySession.at || now, validatedAt: Date.now(), me };
+      cinefySession = { token: candidate,
+        sessionId: cinefySession.token === candidate ? cinefySession.sessionId : "",
+        at: cinefySession.at || now, validatedAt: Date.now(), me };
       return { token: candidate, me, valid: true };
     } catch (error) {
       if (error.status !== 401 && error.status !== 403) {
         return { token: candidate, me: null, valid: null };
       }
-      if (cinefySession.token === candidate) cinefySession = { token: "", at: 0, validatedAt: 0, me: null };
+      if (cinefySession.token === candidate) cinefySession = { token: "", sessionId: "", at: 0, validatedAt: 0, me: null };
       candidate = "";
       if (loginTried) return { token: "", me: null, valid: false };
     }
