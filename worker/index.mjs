@@ -671,16 +671,20 @@ function thumbnailUrl(value, videoId) {
   }
   return "";
 }
-// Avatar de canal só como nome de arquivo: fallback de poster.
-function avatarUrl(value) {
+// Avatar/banner de canal vêm só como nome de arquivo (ex.:
+// "<uuid>.png", confirmado na API pública de criadores): monta
+// https://cdn.cinefy.gg/avatars/<arquivo> e .../banners/<arquivo>.
+function channelArtUrl(value, kind) {
   const direct = imageUrl(value);
   if (direct) return direct;
   const raw = rawImageName(value);
   if (raw && !raw.includes("/")) {
-    return `https://cdn.cinefy.gg/avatars/${encodeURIComponent(raw)}`;
+    return `https://cdn.cinefy.gg/${kind}/${encodeURIComponent(raw)}`;
   }
   return "";
 }
+function avatarUrl(value) { return channelArtUrl(value, "avatars"); }
+function bannerUrl(value) { return channelArtUrl(value, "banners"); }
 
 function normalizeCreator(input) {
   if (!input || typeof input !== "object") return null;
@@ -720,7 +724,7 @@ function normalizeCreator(input) {
     name,
     poster: avatarUrl(creator.avatar || creator.avatarUrl || creator.image ||
       creator.logo || input.avatar),
-    background: imageUrl(creator.banner || creator.background || input.banner),
+    background: bannerUrl(creator.banner || creator.background || input.banner),
     description: text(creator.description || input.description, "Canal Cinefy")
   };
 }
@@ -749,6 +753,8 @@ function normalizeVideo(input, fallbackCreator = null) {
     background: imageUrl(video.banner || video.background || media.backdrop) || creator?.background || "",
     description: text(video.description || media.overview, creator ? `Canal ${creator.name}` : "Vídeo Cinefy"),
     creatorName: creator?.name || "",
+    creatorPoster: creator?.poster || fallbackCreator?.poster || "",
+    creatorBackground: creator?.background || fallbackCreator?.background || "",
     creatorSlug: creator ? (seriesSlug(creator.slug || creator.username || creator.name) || "canal") : "",
     creatorType: creator?.name ? `Cinefy - ${creator.name}` : "Cinefy",
     creatorId: creator?.id || text(video.authorId || video.creatorId),
@@ -1233,6 +1239,8 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
     episode: extractEpisodeNumber(v.name), season: v.season || 1,
     seasonLabel: v.seasonLabel || "", publishedAt: v.publishedAt || "",
     creatorName: v.creatorName || "",
+    creatorPoster: v.creatorPoster || "",
+    creatorBackground: v.creatorBackground || "",
     creatorSlug: v.creatorSlug || seriesSlug(v.creatorName || "") || "canal",
     searchText: `${v.name} ${v.creatorName} ${v.seriesName}`.toLowerCase() }));
   const channels = [];
@@ -1309,9 +1317,14 @@ function seriesPreviewMeta(entry, queue) {
     id: cinefySeriesId(entry),
     type: "series",
     name: entry.seriesName || first.meta.name,
-    poster: first.meta.poster,
-    posterShape: "landscape",
-    background: first.meta.background || first.meta.poster,
+    // Capa do card/meta da série é a arte do CANAL (banner, senão
+    // avatar), sem info de episódio: thumbnail do 1º episódio diz
+    // "Episódios 1 a 9" e confunde. Sem arte do canal, fallback p/
+    // thumbnail atual. Episódios mantêm thumbnail própria.
+    poster: entry.creatorBackground || entry.creatorPoster || first.meta.poster,
+    posterShape: entry.creatorBackground || !entry.creatorPoster ? "landscape" : "square",
+    background: entry.creatorBackground || entry.creatorPoster ||
+      first.meta.background || first.meta.poster,
     description: [entry.creatorName,
       `${queue.length} vídeos`,
       seasons > 1 ? `${seasons} temporadas` : ""].filter(Boolean).join(" · "),
