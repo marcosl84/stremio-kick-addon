@@ -162,7 +162,10 @@ function cinefyChannelMeta(channel, manifestUrl = "", entries = null) {
   })) : undefined;
   const seriesNames = (channel.series || []).map(x => x.name).filter(Boolean);
   return {
-    id: `cinefy_canal_${channel.slug}`, type: "Cinefy", name: channel.name,
+    // type "series": é o que faz o app abrir a tela com temporadas/
+    // episódios (séries/filmes/outros do canal). Com type customizado
+    // ("Cinefy") o cliente ignora videos[] e abre um vídeo qualquer.
+    id: `cinefy_canal_${channel.slug}`, type: "series", name: channel.name,
     poster: channel.background || channel.poster || undefined,
     posterShape: channel.background || !channel.poster ? "landscape" : "square",
     background: channel.background || channel.poster || undefined,
@@ -3762,7 +3765,7 @@ async function fetchManifestWithCinefy(url, env, fetchImpl, ctx = null) {
   const response = await fetchStaticAsset(url, env, fetchImpl);
   try {
     const manifest = await response.clone().json();
-    manifest.version = "1.14.2";
+    manifest.version = "1.14.3";
     manifest.idPrefixes = Array.from(
       new Set([...(manifest.idPrefixes || []), "cinefy_", "cinefy_video_",
         "cinefy_serie_", "cinefy_canal_"])
