@@ -20,13 +20,17 @@ const CINEFY_REBUILD_MIN_INTERVAL_MS = 60_000;
 // paralelo, sem estourar limite da API).
 const CINEFY_LISTING_CONCURRENCY = 6;
 // VODs por autor SEM collapse (collapse=true agrupa: 4 itens; sem ele são
-// todos, ex.: total 193 em 7 páginas de 30). Pagina até cobrir o total,
-// com teto de 10 páginas (300 vídeos) por criador.
+// todos, ex.: total 193 em 7 páginas de 30). Pagina até cobrir o total
+// informado pela API. O teto antigo de 10 páginas (300 vídeos) cortava
+// os conteúdos mais antigos de canais grandes (gabepeixe: séries e
+// filmes sumiam); 50 páginas = 1.500 vídeos por criador, só como trava
+// de segurança — quem manda é o total da API.
 const CINEFY_VIDEOS_PER_PAGE = 30;
-const CINEFY_MAX_PAGES_PER_CREATOR = 10;
+const CINEFY_MAX_PAGES_PER_CREATOR = 50;
 // Teto global de chamadas de listagem por montagem do catálogo: acomoda a
-// paginação de alguns criadores sem explodir (cache SWR ajuda no resto).
-const CINEFY_MAX_LISTING_CALLS = 80;
+// paginação completa de vários criadores sem explodir (cache SWR ajuda
+// no resto). Se bater, o /health registra listing_truncated.
+const CINEFY_MAX_LISTING_CALLS = 400;
 const CINEFY_SESSION_VALID_MS = 5 * 60_000;
 const CINEFY_LOGIN_COOLDOWN_MS = 5 * 60_000;
 const CINEFY_LOGIN_PATH = "/v2/auth/login";
@@ -86,7 +90,8 @@ let cinefyCatalogDebug = {
   raw_counts: {}, payload_keys: null, video_keys: null,
   dropped_live_count: 0, dropped_normalize_count: 0, dropped_duplicate_count: 0,
   creator_id_fields: null, extra_creators_count: null,
-  following_endpoint: null, following_status: null, following_count: null, following_keys: null
+  following_endpoint: null, following_status: null, following_count: null, following_keys: null,
+  listing_truncated: 0
 };
 // Diagnóstico seguro da última validação GET /v2/auth/@me: status, NOMES de
 // campos da resposta (topo + 1 nível em data/user) e erro curto redigido.
@@ -710,7 +715,7 @@ function paginationInfo(payload) {
       if (Number.isFinite(value) && value >= 0) total = value;
     }
     if (pages === null) {
-      const value = Number(source.totalPages ?? source.pages ?? source.lastPage ?? source.pageCount);
+      const value = Number(source.totalPage ?? source.totalPages ?? source.pages ?? source.lastPage ?? source.pageCount);
       if (Number.isFinite(value) && value > 0) pages = value;
     }
   }
@@ -2051,6 +2056,11 @@ function normalizeVideo(input, fallbackCreator = null) {
     releaseInfo: validDate ? String(validDate.getUTCFullYear()) : text(video.releaseInfo || media.releaseYear),
     viewers: Number(video.viewers || video.viewerCount || video.views || 0) || 0,
     creatorSignals: creatorSignals(video),
+    // Tag genérica "filme" do criador: não agrupa (é genérica), mas
+    // classifica o avulso em "Filmes" mesmo sem "FILME" no título.
+    filmTag: (Array.isArray(video.tags) ? video.tags : []).some(tag =>
+      ["filme", "filmes", "movie", "film"].includes(
+        seriesSlug(creatorSignalName(tag)))),
     raw: video
   };
 }
@@ -2139,19 +2149,23 @@ function titleCaseSeriesName(name) {
 function stripEpisodeTail(segment) {
   return String(segment || "").trim()
     .replace(/\bGTAVI\b/gi, "GTA VI")
-    .replace(/\s+t\d+(?:\.\d+)?\b.*$/i, "")
+    .replace(/\s+[st]\d{1,2}(?:e\d{1,3})?\b.*$/i, "")
+    .replace(/\s+#\d+\b.*$/, "")
     .replace(/\s+eps?\.?\s*\d+.*$/i, "")
     .replace(/\s+(?:epis[oó]dios?|eps?\.?|cap[ií]tulos?)\b.*$/i, "")
-    .replace(/\s+\d+\s*(?:temporada|season)\b.*$/i, "")
+    .replace(/\s+\d+[ªº°]?\s*(?:temporada|season)\b.*$/i, "")
     .replace(/\s+(?:season|temporada|parte|fase)\s*\d+\b.*$/i, "")
     .replace(/\s+[-–—]\s*filme\s*$/i, "")
     .replace(/[!¡]+$/g, "").trim();
 }
 function isEpisodeSegment(segment) {
   const seg = String(segment || "").trim();
+  // Só segmento que COMEÇA com o marcador é "só episódio":
+  // "ARKANIS EPISODIO 1" é série+episódio, não segmento de episódio
+  // (senão o sufixo "- MINECRAFT" virava a série).
   return /^(epis[oó]dios?|eps?\.?|cap[ií]tulos?|parte|temporada|season|arco|fase|final)\b/i.test(seg) ||
-    /^\d+\s*(?:temporada|season)\b/i.test(seg) ||
-    /\bepis[oó]dios?\s*\d/i.test(seg) || /^filme$/i.test(seg);
+    /^\d+[ªº°]?\s*(?:temporada|season)\b/i.test(seg) ||
+    /^filme$/i.test(seg);
 }
 
 // --- Divisão por série a partir do título ---
@@ -2180,9 +2194,27 @@ function extractSeriesName(title) {
   // TEMPORADA EPISÓDIO 17", "CÃES DE CAÇA EPISÓDIO 7 SEASON 2 -
   // GABEPEIXE", "ARKANIS SEASON 2 EPISODIO 11 - MINECRAFT",
   // "CHEGAMOS LONGE! - GTA VI PARTE 4", "HOMEM ARANHA 1 - FILME".
-  const t = raw.replace(/^filme\s*:\s*/i, "");
+  const t = raw.replace(/^filme\s*:\s*/i, "")
+    .replace(/^\[?\s*(?:react|reagindo|assistindo)\s*\]?\s*(?:a|ao|à|o)?\s*[:\-–—]?\s+/i, "");
   const parts = t.split(/\s+[-–—]\s+/).map(x => x.trim()).filter(Boolean);
   if (parts.length > 1) {
+    if (isEpisodeSegment(parts[0])) {
+      // "EPISODIO 1 - SERIE": a série é o segmento seguinte.
+      const candidate = parts.slice(1).find(part => !isEpisodeSegment(part));
+      if (candidate) return cleanSeriesName(stripEpisodeTail(candidate));
+    }
+    if (!hasEpisodeMarker(parts[0])) {
+      // "NOME DO EPISODIO - SERIE EPISODIO 1": quem carrega o
+      // marcador de episódio é a série; o 1º segmento é chamada.
+      const candidate = parts.slice(1).find(part => {
+        if (!hasEpisodeMarker(part)) return false;
+        const stripped = stripEpisodeTail(part);
+        // "SERIE EPSILON EPISODIO 1" -> "Serie Epsilon" (válido);
+        // "1 TEMPORADA EPISODIO 1" -> "1" e "TEMPORADA 2" (inválidos).
+        return /[a-zà-ÿ]/i.test(stripped) && !isEpisodeSegment(stripped);
+      });
+      if (candidate) return cleanSeriesName(stripEpisodeTail(candidate));
+    }
     if (parts[0].includes("!")) {
       // Chamada + série/jogo no sufixo: o sufixo é a organização do
       // criador ("...! - GTA VI PARTE 4"). Sufixo que é só o canal
@@ -2206,8 +2238,8 @@ function extractSeasonNumber(title) {
   const text = String(title || "");
   const patterns = [
     /(?:temporada|season|fase)\s*[:#]?\s*(\d{1,2})\b/i,
-    /\b(\d{1,2})\s*(?:temporada|season)\b/i,
-    /\bs(\d{1,2})e\d{1,3}\b/i,
+    /\b(\d{1,2})[ªº°]?\s*(?:temporada|season)\b/i,
+    /\bs(\d{1,2})(?:e\d{1,3})?\b/i,
     /\bt(\d{1,2})\b/i
   ];
   for (const pattern of patterns) {
@@ -2237,7 +2269,8 @@ function extractEpisodeBase(title) {
     /epis[oó]dios?\s*[:#]?\s*(\d{1,4})\b/i,
     /\beps?\.?\s*[:#]?\s*(\d{1,4})\b/i,
     /cap[ií]tulos?\s*[:#]?\s*(\d{1,4})\b/i,
-    /fillers?\s*[:#]?\s*(\d{1,4})\b/i
+    /fillers?\s*[:#]?\s*(\d{1,4})\b/i,
+    /#(\d{1,4})\b/
   ];
   for (const pattern of patterns) {
     const match = text.match(pattern);
@@ -2352,7 +2385,7 @@ function groupSeries(videos) {
 // "Todos" continua primeiro e o manifesto tem teto de sublistas por
 // canal (séries maiores primeiro); rota de série fora do teto segue
 // respondendo, só não aparece no manifesto.
-const MAX_SERIES_CATALOGS_PER_CHANNEL = 20;
+const MAX_SERIES_CATALOGS_PER_CHANNEL = 60;
 function isFilmTitle(title) {
   const t = String(title || "");
   return /(?:^|[\s\-–—:│|(])filme(?:\s*[-–—:│|)]|\s*$)/i.test(t) ||
@@ -2392,7 +2425,7 @@ const FILM_FRANCHISES = [
 function filmFranchise(videos) {
   const tokenIn = (haystack, token) => (`-${haystack}-`).includes(`-${token}-`);
   const films = videos.filter(v => v.groupSource === "title" &&
-    (isFilmTitle(v.name) || !hasEpisodeMarker(v.name)));
+    (isFilmTitle(v.name) || v.filmTag || !hasEpisodeMarker(v.name)));
   const byChannel = new Map();
   for (const v of films) {
     const channelSlug = v.creatorSlug || seriesSlug(v.creatorName || "") || "canal";
@@ -2535,7 +2568,8 @@ function organizeCatalogs(videos, seriesGroups) {
     else if (slug === "outros" || slug === channelSlug) kind = null; // por vídeo
     else if (related && (allFilms || specialKeep)) kind = "serie";
     else if (specialKeep) kind = "serie";
-    else if (allFilms) kind = "filmes";
+    else if (allFilms || group.every(v => v.filmTag && !hasEpisodeMarker(v.name)))
+      kind = "filmes";
     else if (group.length >= 2) kind = "serie";
     else if (group.some(v => hasEpisodeMarker(v.name))) kind = "serie";
     else kind = "outros";
@@ -2670,7 +2704,7 @@ async function resolveExtraCreator(slug, token, fetchImpl) {
   if (!key) return null;
   if (extraCreatorCache.has(key)) return extraCreatorCache.get(key);
   try {
-    for (let page = 1; page <= 5; page += 1) {
+    for (let page = 1; page <= 10; page += 1) {
       const payload = await fetchCinefyJson(
         `/v1/creators/relevant?perPage=40&page=${page}`, token, fetchImpl);
       const items = asArray(payload);
@@ -2843,7 +2877,8 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
       raw_counts: {}, payload_keys: null, video_keys: null,
       dropped_live_count: 0, dropped_normalize_count: 0, dropped_duplicate_count: 0,
       creator_id_fields: null, extra_creators_count: null,
-  following_endpoint: null, following_status: null, following_count: null, following_keys: null
+  following_endpoint: null, following_status: null, following_count: null, following_keys: null,
+  listing_truncated: 0
     };
     return { metas: [] };
   }
@@ -2860,7 +2895,8 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
     raw_counts: {}, payload_keys: null, video_keys: null,
     dropped_live_count: 0, dropped_normalize_count: 0, dropped_duplicate_count: 0,
     creator_id_fields: null, extra_creators_count: null,
-  following_endpoint: null, following_status: null, following_count: null, following_keys: null
+  following_endpoint: null, following_status: null, following_count: null, following_keys: null,
+  listing_truncated: 0
   };
   const creators = await getSubscribedCreators(session, token, fetchImpl);
   const videos = [];
@@ -2972,6 +3008,8 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
       : first.total !== null ? Math.ceil(first.total / CINEFY_VIDEOS_PER_PAGE)
       : null;
     if (knownPages !== null) {
+      if (knownPages > CINEFY_MAX_PAGES_PER_CREATOR)
+        cinefyCatalogDebug.listing_truncated += 1;
       const lastPage = Math.min(CINEFY_MAX_PAGES_PER_CREATOR, knownPages);
       const rest = [];
       for (let page = 2; page <= lastPage; page += 1) rest.push(page);
@@ -2992,6 +3030,8 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
       if (result.items < CINEFY_VIDEOS_PER_PAGE) break;
       if (result.total !== null && rawTotal >= result.total) break;
       if (result.pages !== null && page >= result.pages) break;
+      if (page === CINEFY_MAX_PAGES_PER_CREATOR)
+        cinefyCatalogDebug.listing_truncated += 1;
     }
     return pushedTotal;
   };
