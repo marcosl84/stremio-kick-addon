@@ -3783,7 +3783,7 @@ async function fetchManifestWithCinefy(url, env, fetchImpl, ctx = null) {
   const response = await fetchStaticAsset(url, env, fetchImpl);
   try {
     const manifest = await response.clone().json();
-    manifest.version = "1.14.6";
+    manifest.version = "1.14.7";
     manifest.idPrefixes = Array.from(
       new Set([...(manifest.idPrefixes || []), "cinefy_", "cinefy_video_",
         "cinefy_serie_", "cinefy_canal_"])
@@ -4051,6 +4051,24 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch, ctx = 
   }
 
   const cinefyStreamRoute = parseCinefyItemRoute(url.pathname, "stream");
+  // Card do canal é só introdução (sem videos[]): o app ainda pede
+  // stream dele e, sem resposta, mostra "nenhum add-on forneceu
+  // streams". Responder uma "stream" informativa orientando onde
+  // assistir (externalUrl p/ a página do add-on).
+  if (cinefyStreamRoute && cinefyStreamRoute.kind === "creator" &&
+      String(cinefyStreamRoute.id).startsWith("canal_")) {
+    const slug = String(cinefyStreamRoute.id).slice("canal_".length);
+    const channel = (cinefyCacheGet("vods:all")?.channels || [])
+      .find(c => c.slug === slug);
+    const nome = channel?.name || slug;
+    return jsonResponse({ streams: [{
+      name: "Cinefy",
+      title: `Para assistir ao ${nome}, use as abas Todos, Séries, Filmes ou Outros com o filtro ${nome}.`,
+      description: "Este card é só a introdução do canal seguido no Cinefy.",
+      externalUrl: `${url.origin}/`
+    }], cacheMaxAge: 300, staleRevalidate: 600 }, 200,
+      { "Cache-Control": "no-store, max-age=0" });
+  }
   if (cinefyStreamRoute && cinefyStreamRoute.kind === "series") {
     // Stream é por episódio (cinefy_video_*); ID de série não toca.
     return jsonResponse({ streams: [] }, 200,
