@@ -3721,7 +3721,7 @@ async function fetchManifestWithCinefy(url, env, fetchImpl, ctx = null) {
   const response = await fetchStaticAsset(url, env, fetchImpl);
   try {
     const manifest = await response.clone().json();
-    manifest.version = "1.14.0";
+    manifest.version = "1.14.1";
     manifest.idPrefixes = Array.from(
       new Set([...(manifest.idPrefixes || []), "cinefy_", "cinefy_video_",
         "cinefy_serie_", "cinefy_canal_"])
@@ -3954,7 +3954,11 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch, ctx = 
         cinefyCatalogRoute.channelSlug.toLowerCase(),
         cinefyCatalogRoute.kind, url.origin, ctx, false,
         genre, cinefyCatalogRoute.mode || "");
-      return jsonResponse(body, 200, { "Cache-Control": "no-store, max-age=0" });
+      // cacheMaxAge curto: o cliente do Stremio guarda a resposta do
+      // catálogo por esse tempo; sem ele, o padrão interno segura a
+      // lista antiga e canal recém-seguido "não aparece" na aba.
+      return jsonResponse({ ...body, cacheMaxAge: 300, staleRevalidate: 600 },
+        200, { "Cache-Control": "no-store, max-age=0" });
     } catch (error) {
       console.error("Cinefy catalog failed:", error.message);
       return jsonResponse({ metas: [] }, 200, { "Cache-Control": "no-store, max-age=0" });
