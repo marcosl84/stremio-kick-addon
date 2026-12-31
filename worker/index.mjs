@@ -1144,7 +1144,8 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
     v.catalogSeriesName = v.seriesName;
   }
   const entries = videos.map(v => ({ meta: videoMeta(v), seriesSlug: v.seriesSlug,
-    catalogSeriesSlug: v.catalogSeriesSlug,
+    catalogSeriesSlug: v.catalogSeriesSlug, seriesName: v.seriesName || "",
+    videoId: v.id,
     episode: extractEpisodeNumber(v.name), publishedAt: v.publishedAt || "",
     creatorName: v.creatorName || "",
     creatorSlug: v.creatorSlug || seriesSlug(v.creatorName || "") || "canal",
@@ -1204,14 +1205,64 @@ async function cinefySeriesForManifest(env, fetchImpl) {
   return { series: fresh?.series || [], channels: fresh?.channels || [] };
 }
 
+// Fila de episódios p/ o Stremio emendar no próximo: bingeGroup sozinho
+// NÃO cria fila — ele só escolhe, no próximo vídeo, o stream equivalente.
+// Quem define "próximo" é meta.videos[] (ordenado) + defaultVideoId
+// apontando o episódio aberto. Sem videos[], cada VOD é item solto e o
+// player volta p/ a seleção de qualidade do mesmo episódio ao terminar.
+// bingeGroup identifica série+qualidade: o próximo episódio herda a
+// mesma qualidade escolhida, sem ambiguidade entre variantes.
+function cinefyBingeGroup(entry, height = 0) {
+  const base = entry
+    ? `cinefy-${entry.creatorSlug}-${entry.catalogSeriesSlug || entry.seriesSlug || "serie"}`
+    : "cinefy";
+  return height ? `${base}-${height}p` : base;
+}
+function cinefyEntryFor(videoId) {
+  const cached = cinefyCacheGet("vods:all");
+  return cached?.entries?.find(e => e.meta.id === `cinefy_video_${videoId}`) || null;
+}
+function enrichMetaWithQueue(entry, entries) {
+  const queue = entries
+    .filter(e => e.creatorSlug === entry.creatorSlug &&
+      (e.catalogSeriesSlug || e.seriesSlug) ===
+        (entry.catalogSeriesSlug || entry.seriesSlug))
+    .sort(compareEpisodeOrder);
+  if (queue.length < 2) return entry.meta;
+  return {
+    ...entry.meta,
+    // Nome da série no detalhe; episódio aberto via defaultVideoId.
+    name: entry.seriesName || entry.meta.name,
+    behaviorHints: { defaultVideoId: entry.meta.id },
+    videos: queue.map((e, i) => ({
+      id: e.meta.id,
+      title: e.meta.name,
+      // Posição sequencial garante a ordem da fila mesmo com faixas
+      // sobrepostas no título ("Episódios 1 a 9", "2 a 3"...); o número
+      // real continua no título.
+      season: 1,
+      episode: i + 1,
+      released: e.publishedAt || undefined,
+      thumbnail: e.meta.poster || undefined,
+      overview: e.meta.description || undefined
+    }))
+  };
+}
+
 async function getCinefyMeta(kind, id, env, fetchImpl, requestedType = "") {
   const session = await ensureCinefySession(env, fetchImpl);
   if (!cinefyHasAuth(session)) return null;
   const dynamicType = /^Cinefy - .+/.test(requestedType) ? requestedType : "";
   if (kind === "video") {
-    const cached = cinefyCacheGet("vods:all");
+    let cached = cinefyCacheGet("vods:all");
+    if (!cached?.entries?.length) {
+      // Sem cache não há fila da série: monta o catálogo antes de
+      // responder a meta, senão o detalhe sai sem videos[].
+      try { await getCinefyCatalog(env, fetchImpl); } catch { /* segue p/ detalhe */ }
+      cached = cinefyCacheGet("vods:all");
+    }
     const hit = cached?.entries?.find(e => e.meta.id === `cinefy_video_${id}`);
-    if (hit) return hit.meta;
+    if (hit) return enrichMetaWithQueue(hit, cached.entries);
     for (const path of [`/v1/video/${encodeURIComponent(id)}`, `/v2/videos/${encodeURIComponent(id)}`]) {
       try {
         const payload = await fetchCinefyJson(path, cinefyAuth(session), fetchImpl);
@@ -1366,11 +1417,12 @@ async function getCinefyStreams(kind, id, env, fetchImpl, requestUrl = null) {
       const variants = body ? parseCinefyVariants(body) : [];
       const heights = [...new Set(variants.map(v => v.height).filter(Boolean))];
       if (heights.length > 1) {
+        const entry = cinefyEntryFor(videoId);
         return { streams: heights.map(height => ({
           url: `${proxyBase}?quality=${height}`,
           name: "Cinefy",
           title: `${height}p`,
-          behaviorHints: { bingeGroup: "cinefy" }
+          behaviorHints: { bingeGroup: cinefyBingeGroup(entry, height) }
         })) };
       }
     } catch (error) {
@@ -1382,7 +1434,7 @@ async function getCinefyStreams(kind, id, env, fetchImpl, requestUrl = null) {
       url: proxyBase || playbackUrl,
       name: "Cinefy",
       title: "Cinefy",
-      behaviorHints: { bingeGroup: "cinefy" }
+      behaviorHints: { bingeGroup: cinefyBingeGroup(cinefyEntryFor(videoId)) }
     }]
   };
 }
