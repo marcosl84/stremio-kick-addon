@@ -764,7 +764,7 @@ async function getSubscribedCreators(session, token, fetchImpl) {
   }
   if (!creators.length) {
     try {
-      const feed = await fetchCinefyJson("/v1/feed/creators?perPage=50", token, fetchImpl);
+      const feed = await fetchCinefyJson("/v1/feed/creators?perPage=30", token, fetchImpl);
       const items = asArray(feed);
       cinefyCatalogDebug.feed_creators_count = items.length;
       for (const item of items) push(item);
@@ -868,7 +868,7 @@ async function getCinefyCatalog(env, fetchImpl, search = "") {
     for (const [kind, value] of identifiers) {
       found = await tryListing(
         `author:${kind}`,
-        `/v1/videos?perPage=50&author=${encodeURIComponent(value)}&sortedOrder=desc&collapse=true`,
+        `/v1/videos?perPage=30&author=${encodeURIComponent(value)}&sortedOrder=desc&collapse=true`,
         creator);
       if (found || authBlocked) break;
     }
@@ -877,9 +877,9 @@ async function getCinefyCatalog(env, fetchImpl, search = "") {
       if (channelKey) {
         const encoded = encodeURIComponent(channelKey);
         for (const [label, path] of [
-          ["channel:v1/creators/videos", `/v1/creators/${encoded}/videos?perPage=50&sortedOrder=desc`],
-          ["channel:v2/creators/videos", `/v2/creators/${encoded}/videos?perPage=50&sortedOrder=desc`],
-          ["channel:v1/users/videos", `/v1/users/${encoded}/videos?perPage=50&sortedOrder=desc`]
+          ["channel:v1/creators/videos", `/v1/creators/${encoded}/videos?perPage=30&sortedOrder=desc`],
+          ["channel:v2/creators/videos", `/v2/creators/${encoded}/videos?perPage=30&sortedOrder=desc`],
+          ["channel:v1/users/videos", `/v1/users/${encoded}/videos?perPage=30&sortedOrder=desc`]
         ]) {
           found = await tryListing(label, path, creator);
           if (found || authBlocked) break;
@@ -895,7 +895,7 @@ async function getCinefyCatalog(env, fetchImpl, search = "") {
     for (const version of ["v1", "v2"]) {
       try {
         const payload = await fetchCinefyJson(
-          `/${version}/videos?perPage=50&sortedOrder=desc`, token, fetchImpl);
+          `/${version}/videos?perPage=30&sortedOrder=desc`, token, fetchImpl);
         const items = asArray(payload);
         cinefyCatalogDebug.fallback_videos_count =
           (cinefyCatalogDebug.fallback_videos_count || 0) + items.length;
