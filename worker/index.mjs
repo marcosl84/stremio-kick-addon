@@ -2050,6 +2050,7 @@ function normalizeVideo(input, fallbackCreator = null) {
     publishedAt: validDate ? validDate.toISOString() : "",
     releaseInfo: validDate ? String(validDate.getUTCFullYear()) : text(video.releaseInfo || media.releaseYear),
     viewers: Number(video.viewers || video.viewerCount || video.views || 0) || 0,
+    creatorSignals: creatorSignals(video),
     raw: video
   };
 }
@@ -2068,6 +2069,91 @@ function creatorMeta(creator) {
 }
 
 
+
+// --- Sinais de organização do próprio criador (prioridade) ---
+// A API de listagem expõe tags (quase sempre genéricas: "react" no
+// Coringa, "games" esparso no gabepeixe) e type="vod" p/ todos; não
+// há coleção/playlist/categoria no payload da lista. catalogTitle só
+// vem no detalhe (ex.: The Mentalist) e esparso. Por isso: sinal do
+// criador/plataforma (coleção, playlist, categoria, catalogTitle ou
+// tag específica) só agrupa se for consistente no canal (2+ vídeos,
+// ou coleção/playlist explícita); tag genérica é ignorada p/ não
+// fundir o canal inteiro. Sem sinal consistente, vale o título —
+// que é onde o criador de fato organiza (série/franquia/jogo).
+const GENERIC_CREATOR_TAGS = new Set([
+  "react", "reacao", "games", "game", "gameplay", "cinema", "filme",
+  "filmes", "serie", "series", "anime", "manga", "live", "vod",
+  "video", "videos", "entretenimento", "diversao", "humor", "cortes",
+  "corte", "reacts", "assistindo", "maratona", "completo", "hd"
+]);
+function creatorSignalName(value) {
+  if (typeof value === "string") return value.trim();
+  if (value && typeof value === "object")
+    return String(value.name || value.title || value.label || "").trim();
+  return "";
+}
+function creatorSignals(input) {
+  if (!input || typeof input !== "object") return [];
+  const out = [];
+  const push = (value, source) => {
+    const name = creatorSignalName(value);
+    const slug = seriesSlug(name);
+    if (name && slug && !out.some(s => s.source === source && s.slug === slug))
+      out.push({ name, slug, source });
+  };
+  for (const [field, source] of [
+    ["collection", "collection"], ["collections", "collection"],
+    ["playlist", "playlist"], ["playlists", "playlist"],
+    ["category", "category"], ["categories", "category"]
+  ]) {
+    const value = input[field];
+    if (Array.isArray(value)) value.forEach(v => push(v, source));
+    else if (value) push(value, source);
+  }
+  if (input.catalogTitle) push(input.catalogTitle, "catalogTitle");
+  const tags = Array.isArray(input.tags) ? input.tags : [];
+  for (const tag of tags) {
+    const name = creatorSignalName(tag);
+    const slug = seriesSlug(name);
+    if (slug && slug.length >= 3 && !GENERIC_CREATOR_TAGS.has(slug))
+      push(name, "tag");
+  }
+  return out;
+}
+const CREATOR_SIGNAL_PRIORITY = {
+  collection: 0, playlist: 1, category: 2, catalogTitle: 3, tag: 4
+};
+function titleCaseSeriesName(name) {
+  const raw = String(name || "").trim();
+  if (!raw || /[a-zà-ÿ]/.test(raw)) return raw;
+  const keep = new Set(["GTA", "VI", "II", "III", "IV", "V", "X", "MCU", "DC", "QSMP2"]);
+  const small = new Set(["de", "da", "do", "das", "dos", "e", "o", "a", "em", "no", "na", "x", "of", "the"]);
+  return raw.split(/\s+/).map((word, i) => {
+    const bare = word.replace(/[^A-Za-zÀ-ÿ0-9]/g, "");
+    if (keep.has(bare.toUpperCase()) || /\d/.test(bare)) return word.toUpperCase();
+    const lower = word.toLowerCase();
+    if (i > 0 && small.has(lower)) return lower;
+    return lower.charAt(0).toUpperCase() + lower.slice(1);
+  }).join(" ");
+}
+function stripEpisodeTail(segment) {
+  return String(segment || "").trim()
+    .replace(/\bGTAVI\b/gi, "GTA VI")
+    .replace(/\s+t\d+(?:\.\d+)?\b.*$/i, "")
+    .replace(/\s+eps?\.?\s*\d+.*$/i, "")
+    .replace(/\s+(?:epis[oó]dios?|eps?\.?|cap[ií]tulos?)\b.*$/i, "")
+    .replace(/\s+\d+\s*(?:temporada|season)\b.*$/i, "")
+    .replace(/\s+(?:season|temporada|parte|fase)\s*\d+\b.*$/i, "")
+    .replace(/\s+[-–—]\s*filme\s*$/i, "")
+    .replace(/[!¡]+$/g, "").trim();
+}
+function isEpisodeSegment(segment) {
+  const seg = String(segment || "").trim();
+  return /^(epis[oó]dios?|eps?\.?|cap[ií]tulos?|parte|temporada|season|arco|fase|final)\b/i.test(seg) ||
+    /^\d+\s*(?:temporada|season)\b/i.test(seg) ||
+    /\bepis[oó]dios?\s*\d/i.test(seg) || /^filme$/i.test(seg);
+}
+
 // --- Divisão por série a partir do título ---
 // Padrões: "Attack on Titan │ Episódios 29 a 31",
 // "ADEUS NARUTO! │ Naruto Shippuden │ Episódios 499 a 500",
@@ -2077,30 +2163,50 @@ function seriesSlug(name) {
     .toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
 }
 function extractSeriesName(title) {
-  const segments = String(title || "").split(/[│|]/).map(x => x.trim()).filter(Boolean);
-  if (!segments.length) return "Outros";
-  const isEpisode = seg => /^(epis[oó]dios?|eps?\.?|cap[ií]tulos?|parte|temporada|season|arco|fase)\b/i.test(seg) ||
-    /\bepis[oó]dios?\s*\d/i.test(seg);
-  const candidates = segments.filter(seg => !isEpisode(seg));
-  if (!candidates.length) return "Outros";
-  if (candidates.length === 1) return cleanSeriesName(candidates[0]);
-  // Chamada costuma vir em caixa alta e/ou com "!": prefere o segmento
-  // em caixa mista (nome da série), o mais à direita entre eles.
-  const mixed = candidates.filter(seg => /[a-zà-ÿ]/.test(seg) && !seg.includes("!"));
-  const chosen = mixed.length ? mixed[mixed.length - 1] : candidates[candidates.length - 1];
-  return cleanSeriesName(chosen);
+  const raw = String(title || "").trim();
+  if (!raw) return "Outros";
+  const segments = raw.split(/[│|]/).map(x => x.trim()).filter(Boolean);
+  if (segments.length > 1) {
+    const candidates = segments.filter(seg => !isEpisodeSegment(seg));
+    if (!candidates.length) return "Outros";
+    if (candidates.length === 1) return cleanSeriesName(stripEpisodeTail(candidates[0]));
+    // Chamada costuma vir em caixa alta e/ou com "!": prefere o segmento
+    // em caixa mista (nome da série), o mais à direita entre eles.
+    const mixed = candidates.filter(seg => /[a-zà-ÿ]/.test(seg) && !seg.includes("!"));
+    const chosen = mixed.length ? mixed[mixed.length - 1] : candidates[candidates.length - 1];
+    return cleanSeriesName(stripEpisodeTail(chosen));
+  }
+  // Título com hífen (padrão do gabepeixe): "O MENTALISTA - 2
+  // TEMPORADA EPISÓDIO 17", "CÃES DE CAÇA EPISÓDIO 7 SEASON 2 -
+  // GABEPEIXE", "ARKANIS SEASON 2 EPISODIO 11 - MINECRAFT",
+  // "CHEGAMOS LONGE! - GTA VI PARTE 4", "HOMEM ARANHA 1 - FILME".
+  const t = raw.replace(/^filme\s*:\s*/i, "");
+  const parts = t.split(/\s+[-–—]\s+/).map(x => x.trim()).filter(Boolean);
+  if (parts.length > 1) {
+    if (parts[0].includes("!")) {
+      // Chamada + série/jogo no sufixo: o sufixo é a organização do
+      // criador ("...! - GTA VI PARTE 4"). Sufixo que é só o canal
+      // ("...! - GABEPEIXE") cai no slug do canal -> Outros.
+      const candidate = parts.slice(1).find(part => !isEpisodeSegment(part));
+      if (candidate) return cleanSeriesName(stripEpisodeTail(candidate));
+    }
+    return cleanSeriesName(stripEpisodeTail(parts[0]));
+  }
+  return cleanSeriesName(stripEpisodeTail(t));
 }
 function cleanSeriesName(name) {
-  return String(name || "").replace(/\s+/g, " ")
+  const cleaned = String(name || "").replace(/\s+/g, " ")
     .replace(/[\s\-–—:]+(temporada|season|parte)\s*\d{1,2}\s*$/i, "")
-    .replace(/[!¡]+$/g, "").trim() || "Outros";
+    .replace(/[!¡:;\-–—]+$/g, "").trim() || "Outros";
+  return titleCaseSeriesName(cleaned);
 }
 // Temporada explícita no título: "Temporada 2", "Season 2", "Parte 2",
 // "T2", "S02E05". Sem marcador, null (a fase decide — ver assignSeasons).
 function extractSeasonNumber(title) {
   const text = String(title || "");
   const patterns = [
-    /(?:temporada|season|parte|fase)\s*[:#]?\s*(\d{1,2})\b/i,
+    /(?:temporada|season|fase)\s*[:#]?\s*(\d{1,2})\b/i,
+    /\b(\d{1,2})\s*(?:temporada|season)\b/i,
     /\bs(\d{1,2})e\d{1,3}\b/i,
     /\bt(\d{1,2})\b/i
   ];
@@ -2108,12 +2214,23 @@ function extractSeasonNumber(title) {
     const match = text.match(pattern);
     if (match) return Number(match[1]);
   }
+  // "Parte N" só é temporada quando é segmento isolado e não há
+  // episódio numerado ("GTA VI │ Parte 1"); embutida ("GTA VI PARTE
+  // 4", "EPISÓDIO 28 - PARTE 2") é sequência dentro da temporada.
+  if (extractEpisodeBase(text) == null) {
+    const segments = text.split(/[│|]|\s+[-–—]\s+/).map(x => x.trim());
+    for (const segment of segments) {
+      const match = segment.match(/^parte\s*(\d{1,2})$/i);
+      if (match) return Number(match[1]);
+    }
+  }
   return null;
 }
 // Número do episódio a partir do título: "Episódios 29 a 31" -> 29,
 // "Episódio 220" -> 220, "Episódios 499 a 500" -> 499 (primeiro número).
-// Sem número reconhecível, retorna null.
-function extractEpisodeNumber(title) {
+// "EPISÓDIO 28 - PARTE 2" -> 28.2 (ordem dentro do episódio);
+// "GTA VI PARTE 4" -> 4. Sem número reconhecível, retorna null.
+function extractEpisodeBase(title) {
   const text = String(title || "");
   const patterns = [
     /\bs\d{1,2}e(\d{1,3})\b/i,
@@ -2127,6 +2244,13 @@ function extractEpisodeNumber(title) {
     if (match) return Number(match[1]);
   }
   return null;
+}
+function extractEpisodeNumber(title) {
+  const text = String(title || "");
+  const base = extractEpisodeBase(text);
+  const parte = text.match(/\bparte\s*(\d{1,2})\b/i);
+  if (base != null) return parte ? base + Number(parte[1]) / 10 : base;
+  return parte ? Number(parte[1]) : null;
 }
 // Ordem dentro da sublista por série: episódio crescente (começa no 1);
 // sem número vai para o fim, mantendo a ordem por data (mais recente
@@ -2144,11 +2268,35 @@ function compareEpisodeOrder(a, b) {
 // um nome normalizado é prefixo do outro, sem misturar criadores.
 // Retorna [{slug,name,count,channelSlug,channelName}].
 function groupSeries(videos) {
+  // Sinal do criador consistente no canal tem prioridade sobre o
+  // título; sinal esparso/genérico não fragmenta a série do título.
+  const signalCounts = new Map();
+  for (const v of videos) {
+    const channelSlug = v.creatorSlug || seriesSlug(v.creatorName || "") || "canal";
+    for (const signal of v.creatorSignals || []) {
+      const key = `${channelSlug}:${signal.source}:${signal.slug}`;
+      signalCounts.set(key, (signalCounts.get(key) || 0) + 1);
+    }
+  }
   const byKey = new Map();
   for (const v of videos) {
-    const name = extractSeriesName(v.name);
-    const slug = seriesSlug(name) || "outros";
     const channelSlug = v.creatorSlug || seriesSlug(v.creatorName || "") || "canal";
+    const signal = [...(v.creatorSignals || [])]
+      .filter(sig => sig.slug !== channelSlug &&
+        ((signalCounts.get(`${channelSlug}:${sig.source}:${sig.slug}`) || 0) >= 2 ||
+         sig.source === "collection" || sig.source === "playlist"))
+      .sort((a, b) => CREATOR_SIGNAL_PRIORITY[a.source] - CREATOR_SIGNAL_PRIORITY[b.source])[0];
+    let name = signal ? titleCaseSeriesName(signal.name) : extractSeriesName(v.name);
+    if (!signal) {
+      // Prefixo/sufixo do próprio canal não é série: "GABEPEIXE NO
+      // QSMP2" -> "QSMP2"; "... - GABEPEIXE" já cai no slug do canal.
+      const words = name.split(/\s+/);
+      const creatorWords = channelSlug.split("-").length;
+      if (seriesSlug(words.slice(0, creatorWords).join(" ")) === channelSlug &&
+          /^(no|na|em|joga|jogando)$/i.test(words[creatorWords] || ""))
+        name = words.slice(creatorWords + 1).join(" ") || name;
+    }
+    const slug = signal ? signal.slug : (seriesSlug(name) || "outros");
     const key = `${channelSlug}:${slug}`;
     if (!byKey.has(key)) {
       byKey.set(key, { slug, name, count: 0, channelSlug,
@@ -2160,6 +2308,8 @@ function groupSeries(videos) {
     // separa as temporadas (ex.: "Naruto" clássico x "Naruto Shippuden").
     v.rawSeriesName = name; v.rawSeriesSlug = slug;
     v.seasonHint = extractSeasonNumber(v.name);
+    v.episode = extractEpisodeNumber(v.name);
+    v.groupSource = signal ? signal.source : "title";
   }
   // Funde slug mais longo no mais curto quando é prefixo com hífen,
   // somente dentro do mesmo canal.
@@ -2220,7 +2370,129 @@ function hasEpisodeMarker(title) {
 // catalogSeriesSlug só é o slug da série em sublista de verdade; em
 // Filmes/Outros é único por vídeo, p/ a fila/card de série não fundir
 // filmes avulsos num card só. Retorna só as sublistas de série.
+// Franquias de filmes: sequência do mesmo universo vira sublista da
+// franquia em vez de cair em "Filmes" genérico — mas só quando há
+// grupo de verdade no canal (2+ filmes); filme único continua em
+// "Filmes". Dicionário cobre variantes que o prefixo não pega
+// ("Espetacular Homem Aranha", "Aranhaverso"); o prefixo comum cobre
+// franquia futura sem dicionário ("Velozes e Furiosos 9/10").
+const FILM_FRANCHISES = [
+  ["Homem-Aranha", ["homem-aranha", "aranhaverso"]],
+  ["Homem de Ferro", ["homem-de-ferro"]],
+  ["Capitão América", ["capitao-america"]],
+  ["Vingadores", ["vingadores", "avengers"]],
+  ["Guardiões da Galáxia", ["guardioes-da-galaxia"]],
+  ["Thor", ["thor"]],
+  ["Venom", ["venom"]],
+  ["Harry Potter", ["harry-potter"]],
+  ["Se Beber, Não Case", ["se-beber-nao-case"]],
+  ["Todo Mundo em Pânico", ["todo-mundo-em-panico", "tudo-mundo-em-panico"]],
+  ["Kick-Ass", ["kickass", "kick-ass"]]
+];
+function filmFranchise(videos) {
+  const tokenIn = (haystack, token) => (`-${haystack}-`).includes(`-${token}-`);
+  const films = videos.filter(v => v.groupSource === "title" &&
+    (isFilmTitle(v.name) || !hasEpisodeMarker(v.name)));
+  const byChannel = new Map();
+  for (const v of films) {
+    const channelSlug = v.creatorSlug || seriesSlug(v.creatorName || "") || "canal";
+    if (!byChannel.has(channelSlug)) byChannel.set(channelSlug, []);
+    byChannel.get(channelSlug).push(v);
+  }
+  for (const channelFilms of byChannel.values()) {
+    const assigned = new Map();
+    for (const v of channelFilms) {
+      const titleSlug = seriesSlug(v.name);
+      const hit = FILM_FRANCHISES.find(([, patterns]) =>
+        patterns.some(pattern => tokenIn(titleSlug, pattern)));
+      if (hit) assigned.set(v, { name: hit[0], slug: seriesSlug(hit[0]) });
+    }
+    // Prefixo comum do nome-base (sem número final/subtítulo) entre
+    // filmes do canal: franquia não mapeada também agrupa.
+    const bases = channelFilms.filter(v => !assigned.has(v)).map(v => {
+      const tokens = (v.seriesSlug || "").split("-").filter(Boolean);
+      while (tokens.length && /^\d+$/.test(tokens[tokens.length - 1])) tokens.pop();
+      return { v, tokens };
+    });
+    for (const { v, tokens } of bases) {
+      let best = null;
+      for (let len = Math.min(tokens.length, 4); len >= 2 && !best; len--) {
+        const prefix = tokens.slice(0, len).join("-");
+        if (["o", "a", "the", "um", "uma"].includes(tokens[0]) && len < 3) continue;
+        if (["de", "da", "do", "e", "em", "no", "na", "o", "a", "the", "of"].includes(tokens[len - 1])) continue;
+        const sharing = bases.filter(other =>
+          other.tokens.slice(0, len).join("-") === prefix);
+        if (sharing.length >= 2) best = { prefix, len };
+      }
+      if (best) {
+        const words = (v.seriesName || "").split(/\s+/).slice(0, best.len);
+        assigned.set(v, { name: cleanSeriesName(words.join(" ")), slug: best.prefix });
+      }
+    }
+    const counts = new Map();
+    for (const franchise of assigned.values())
+      counts.set(franchise.slug, (counts.get(franchise.slug) || 0) + 1);
+    const groups = new Map();
+    for (const [v, franchise] of assigned) {
+      if ((counts.get(franchise.slug) || 0) < 2) continue;
+      v.seriesName = franchise.name; v.seriesSlug = franchise.slug;
+      v.rawSeriesName = franchise.name; v.rawSeriesSlug = franchise.slug;
+      v.season = 1; v.seasonLabel = ""; v.franchiseGroup = true;
+      if (!groups.has(franchise.slug)) groups.set(franchise.slug, []);
+      groups.get(franchise.slug).push(v);
+    }
+    // Ordem da fila = ordem em que o criador publicou a sequência.
+    for (const group of groups.values()) {
+      [...group].sort((a, b) =>
+        String(a.publishedAt || "").localeCompare(String(b.publishedAt || "")))
+        .forEach((v, i) => { v.episode = i + 1; });
+    }
+  }
+}
 function organizeCatalogs(videos, seriesGroups) {
+  filmFranchise(videos);
+  // Coleção/playlist do criador sem número de episódio: fila na
+  // ordem de publicação (a ordem em que ele montou a sequência).
+  {
+    const bySignal = new Map();
+    for (const v of videos) {
+      if (!v.groupSource || v.groupSource === "title" || v.episode != null) continue;
+      const key = `${v.creatorSlug || "canal"}:${v.seriesSlug}`;
+      if (!bySignal.has(key)) bySignal.set(key, []);
+      bySignal.get(key).push(v);
+    }
+    for (const group of bySignal.values())
+      [...group].sort((a, b) =>
+        String(a.publishedAt || "").localeCompare(String(b.publishedAt || "")))
+        .forEach((v, i) => { v.episode = i + 1; });
+  }
+  // Avulso cujo sufixo é uma série real do canal entra nela
+  // ("ACHAMOS UM PÉ GRANDE! - GTA VI" -> GTA VI), em vez de Outros.
+  {
+    const counts = new Map();
+    for (const v of videos) {
+      const channelSlug = v.creatorSlug || seriesSlug(v.creatorName || "") || "canal";
+      const key = `${channelSlug}:${v.seriesSlug}`;
+      counts.set(key, (counts.get(key) || 0) + 1);
+    }
+    for (const v of videos) {
+      if (isFilmTitle(v.name) || hasEpisodeMarker(v.name)) continue;
+      const channelSlug = v.creatorSlug || seriesSlug(v.creatorName || "") || "canal";
+      if ((counts.get(`${channelSlug}:${v.seriesSlug}`) || 0) >= 2) continue;
+      const segments = String(v.name || "").split(/[│|]|\s+[-–—]\s+/)
+        .map(seg => seriesSlug(stripEpisodeTail(seg))).filter(Boolean);
+      // Só sufixo conta: "Naruto │ Rock Lee vs Gaara" é especial
+      // próprio, não entra na fila do Naruto.
+      const last = segments[segments.length - 1];
+      const target = last && last !== v.seriesSlug && last !== channelSlug &&
+        (counts.get(`${channelSlug}:${last}`) || 0) >= 2 ? last : null;
+      if (!target) continue;
+      const donor = videos.find(other => other !== v &&
+        (other.creatorSlug || "canal") === channelSlug && other.seriesSlug === target);
+      v.seriesSlug = target; v.seriesName = donor?.seriesName || v.seriesName;
+      v.rawSeriesSlug = target; v.rawSeriesName = v.seriesName;
+    }
+  }
   const groups = new Map();
   for (const v of videos) {
     const channelSlug = v.creatorSlug || seriesSlug(v.creatorName || "") || "canal";
@@ -2259,7 +2531,8 @@ function organizeCatalogs(videos, seriesGroups) {
     const specialKeep = /\bfillers?\b/i.test(`${name} ${group[0].name}`) ||
       (related && /\b(especial|special|ova|vs\.?)\b/i.test(`${name} ${group[0].name}`));
     let kind;
-    if (slug === "outros" || slug === channelSlug) kind = null; // por vídeo
+    if (group.some(v => v.franchiseGroup)) kind = "serie";
+    else if (slug === "outros" || slug === channelSlug) kind = null; // por vídeo
     else if (related && (allFilms || specialKeep)) kind = "serie";
     else if (specialKeep) kind = "serie";
     else if (allFilms) kind = "filmes";
@@ -2276,10 +2549,15 @@ function organizeCatalogs(videos, seriesGroups) {
         : videoKind === "filmes" ? "Filmes" : "Outros";
     }
   }
-  return seriesGroups.filter(item => {
-    const group = groups.get(`${item.channelSlug}:${item.slug}`) || [];
-    return group[0]?.catalogKind === "serie";
-  });
+  return [...groups.entries()]
+    .filter(([, group]) => group[0]?.catalogKind === "serie")
+    .map(([key, group]) => {
+      const [channelSlug, slug] = key.split(":");
+      return { slug, name: group[0].seriesName || slug, count: group.length,
+        channelSlug, channelName: group[0].creatorName || "" };
+    })
+    .sort((a, b) => a.channelName.localeCompare(b.channelName) ||
+      b.count - a.count || a.name.localeCompare(b.name));
 }
 // Temporadas dentro de cada série agrupada (por canal):
 // - marcador explícito no título ("Temporada 2", "Parte 2", "T2",
@@ -2326,10 +2604,31 @@ function assignSeasons(videos) {
       }
     }
     const hasExplicit = group.some(v => v.seasonHint != null);
+    // Fase-sequência com temporadas explícitas próprias (Ben 10
+    // clássico T1-T4 -> Força Alienígena T1-T3 -> Supremacia T1-T2):
+    // a fase seguinte, publicada depois que a anterior terminou,
+    // continua a numeração (5-7, 8-9) em vez de sobrepor a T1.
+    // Fase intercalada (Arkanis Prelúdio dentro da S2) não desloca.
+    const phaseOffset = new Map();
+    if (hasExplicit && phaseOrder.length > 1) {
+      let offset = 0, prevLatest = "", prevMax = 0;
+      for (const phase of phaseOrder) {
+        const phaseVideos = group.filter(v => (v.rawSeriesSlug || v.seriesSlug) === phase);
+        const earliest = phaseVideos.map(v => String(v.publishedAt || "")).filter(Boolean).sort()[0] || "";
+        const latest = phaseVideos.map(v => String(v.publishedAt || "")).filter(Boolean).sort().pop() || "";
+        if (prevLatest && earliest && earliest > prevLatest) offset += prevMax;
+        phaseOffset.set(phase, offset);
+        prevMax = Math.max(0, ...phaseVideos.map(v => v.seasonHint || 0));
+        if (latest > prevLatest) prevLatest = latest;
+      }
+    }
     for (const v of group) {
       if (v.seasonHint != null) {
-        v.season = v.seasonHint;
-        v.seasonLabel = `Temporada ${v.seasonHint}`;
+        const offset = phaseOffset.get(v.rawSeriesSlug || v.seriesSlug) || 0;
+        v.season = v.seasonHint + offset;
+        v.seasonLabel = offset
+          ? `${v.rawSeriesName || v.seriesName} · Temporada ${v.seasonHint}`
+          : `Temporada ${v.seasonHint}`;
       } else if (hasExplicit) {
         v.season = 1;
         v.seasonLabel = "Temporada 1";
@@ -2780,7 +3079,7 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
     catalogSeriesSlug: v.catalogSeriesSlug, catalogKind: v.catalogKind,
     catalogSlug: v.catalogSlug, seriesName: v.seriesName || "",
     videoId: v.id,
-    episode: extractEpisodeNumber(v.name), season: v.season || 1,
+    episode: v.episode ?? extractEpisodeNumber(v.name), season: v.season || 1,
     seasonLabel: v.seasonLabel || "", publishedAt: v.publishedAt || "",
     creatorName: v.creatorName || "",
     creatorPoster: v.creatorPoster || "",
@@ -3253,7 +3552,7 @@ async function fetchManifestWithCinefy(url, env, fetchImpl, ctx = null) {
   const response = await fetchStaticAsset(url, env, fetchImpl);
   try {
     const manifest = await response.clone().json();
-    manifest.version = "1.12.0";
+    manifest.version = "1.13.0";
     manifest.idPrefixes = Array.from(
       new Set([...(manifest.idPrefixes || []), "cinefy_", "cinefy_video_",
         "cinefy_serie_"])
