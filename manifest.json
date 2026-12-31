@@ -48,7 +48,8 @@
   "idPrefixes": [
     "kick_",
     "cinefy_",
-    "cinefy_video_"
+    "cinefy_video_",
+    "cinefy_serie_"
   ],
   "logo": "https://kick.com/favicon.ico",
   "name": "Kick Live",
@@ -63,5 +64,5 @@
     "Cinefy",
     "series"
   ],
-  "version": "1.9.0"
+  "version": "1.10.0"
 }

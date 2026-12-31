@@ -1270,7 +1270,60 @@ function sliceCatalog(catalog, search, skipCount, seriesSlugFilter, channelSlugF
   if (seriesSlugFilter || catalogKind === "serie" || catalogKind === "outros") {
     entries = [...entries].sort(compareEpisodeOrder);
   }
-  return { metas: entries.slice(skipCount).map(e => e.meta) };
+  // Card de série com ID ESTÁVEL (não o ID de um episódio): no cliente
+  // de TV, card type customizado + meta series com o mesmo ID do
+  // episódio fazia o cliente auto-selecionar o 1º vídeo e cair direto
+  // na qualidade, sem deixar escolher temporada -> episódio. Série com
+  // 2+ vídeos vira UM card type "series" (na sublista, no "Todos" e na
+  // busca, na posição do episódio mais recente dela); vídeo único
+  // (especial/filler solto) continua card de episódio. A fila completa,
+  // com temporadas, vive na meta da série.
+  const metas = [];
+  const seenSeries = new Set();
+  for (const entry of entries) {
+    const queue = seriesQueueFor(entry, catalog.entries || []);
+    if (queue.length < 2) { metas.push(entry.meta); continue; }
+    const id = cinefySeriesId(entry);
+    if (seenSeries.has(id)) continue;
+    seenSeries.add(id);
+    metas.push(seriesPreviewMeta(entry, queue));
+  }
+  return { metas: metas.slice(skipCount) };
+}
+function cinefySeriesId(entry) {
+  return `cinefy_serie_${entry.creatorSlug}_${entry.catalogSeriesSlug || entry.seriesSlug}`;
+}
+function seriesQueueFor(entry, entries) {
+  return entries
+    .filter(e => e.creatorSlug === entry.creatorSlug &&
+      (e.catalogSeriesSlug || e.seriesSlug) ===
+        (entry.catalogSeriesSlug || entry.seriesSlug))
+    .sort(compareEpisodeOrder);
+}
+function seriesPreviewMeta(entry, queue) {
+  const first = queue[0];
+  const seasons = new Set(queue.map(e => e.season || 1)).size;
+  const years = queue.map(e => String(e.publishedAt || "").slice(0, 4))
+    .filter(y => /^\d{4}$/.test(y)).sort();
+  return {
+    id: cinefySeriesId(entry),
+    type: "series",
+    name: entry.seriesName || first.meta.name,
+    poster: first.meta.poster,
+    posterShape: "landscape",
+    background: first.meta.background || first.meta.poster,
+    description: [entry.creatorName,
+      `${queue.length} vídeos`,
+      seasons > 1 ? `${seasons} temporadas` : ""].filter(Boolean).join(" · "),
+    releaseInfo: years.length
+      ? (years[0] === years[years.length - 1] ? years[0]
+        : `${years[0]}-${years[years.length - 1]}`)
+      : first.meta.releaseInfo,
+    genres: [entry.creatorName, "Cinefy"].filter(Boolean)
+    // Sem behaviorHints.defaultVideoId de propósito: é ele que faz o
+    // cliente pular direto a um episódio. Sem ele, abre na tela da
+    // série, temporadas selecionáveis antes dos episódios.
+  };
 }
 // Séries p/ manifesto dinâmico: usa cache; se vazio, monta o catálogo
 // com teto de tempo p/ não travar a instalação do add-on.
@@ -1299,11 +1352,12 @@ async function cinefySeriesForManifest(env, fetchImpl) {
 // todo episódio: antes incluía canal/série vindos do cache do isolate,
 // e com cache frio o grupo mudava ("cinefy-1080p") entre um episódio e
 // outro — o cliente não casava a escolha e voltava p/ a seleção.
-// Detalhe de episódio de série responde type "series" (catálogos seguem
-// no Tipo por canal "Cinefy - <canal>"): o cliente ignora videos[]/fila
-// em tipo customizado, então só o type nativo faz aparecer o botão de
-// próximo episódio e emendar. Manifesto declara "series" em types p/
-// o cliente chamar meta/stream dos episódios nesse type.
+// Série responde type "series" com ID estável cinefy_serie_<canal>_<
+// série>, separado do ID dos episódios (catálogos seguem no Tipo por
+// canal "Cinefy - <canal>"): o cliente ignora videos[]/fila em tipo
+// customizado, e meta series com o ID do episódio faz o cliente de TV
+// auto-selecionar o 1º vídeo. Manifesto declara "series" p/ o cliente
+// chamar meta da série e stream dos episódios nesse type.
 function cinefyBingeGroup(entry, height = 0) {
   return height ? `cinefy-${height}p` : "cinefy-auto";
 }
@@ -1312,23 +1366,20 @@ function cinefyEntryFor(videoId) {
   return cached?.entries?.find(e => e.meta.id === `cinefy_video_${videoId}`) || null;
 }
 function enrichMetaWithQueue(entry, entries, forceSeries = false) {
-  const queue = entries
-    .filter(e => e.creatorSlug === entry.creatorSlug &&
-      (e.catalogSeriesSlug || e.seriesSlug) ===
-        (entry.catalogSeriesSlug || entry.seriesSlug))
-    .sort(compareEpisodeOrder);
+  const queue = seriesQueueFor(entry, entries);
   if (queue.length < 2) {
     return forceSeries ? { ...entry.meta, type: "series" } : entry.meta;
   }
   return {
-    ...entry.meta,
-    type: "series",
-    // Nome da série no detalhe, SEM defaultVideoId: com ele o cliente
-    // pula direto ao episódio e o seletor de temporadas só pisca.
-    // Sem ele abre na série, temporadas antes dos episódios (pedido do
-    // Luciano, ~500 eps). Trade-off: abrir um card de episódio não
-    // pré-seleciona aquele episódio; ele escolhe na lista.
-    name: entry.seriesName || entry.meta.name,
+    ...seriesPreviewMeta(entry, queue),
+    // ID estável da série, DIFERENTE do ID de qualquer episódio, e sem
+    // defaultVideoId: meta series com o ID do episódio clicado fazia o
+    // cliente de TV auto-selecionar o 1º vídeo e cair na qualidade,
+    // com as temporadas só piscando. Assim abre na tela da série,
+    // temporadas antes dos episódios (pedido do Luciano, ~500 eps).
+    // Vale também p/ a rota legada cinefy_video_*: ela responde a
+    // mesma meta de série. Trade-off: card/biblioteca antigos por
+    // episódio passam a apontar p/ a série, sem pré-selecionar ep.
     videos: (() => {
       const perSeason = new Map();
       return queue.map(e => {
@@ -1357,6 +1408,18 @@ async function getCinefyMeta(kind, id, env, fetchImpl, requestedType = "") {
   if (!cinefyHasAuth(session)) return null;
   const dynamicType = /^Cinefy - .+/.test(requestedType) ? requestedType : "";
   const forceSeries = requestedType === "series";
+  if (kind === "series") {
+    let cached = cinefyCacheGet("vods:all");
+    if (!cached?.entries?.length) {
+      try { await getCinefyCatalog(env, fetchImpl); } catch { /* sem cache: 404 */ }
+      cached = cinefyCacheGet("vods:all");
+    }
+    // ID estável cinefy_serie_<canal>_<série>: casa com as entradas em
+    // cache (canal/série podem ter hífens, então não dá p/ fatiar).
+    const hit = cached?.entries?.find(e => cinefySeriesId(e) === `cinefy_serie_${id}`);
+    if (hit) return enrichMetaWithQueue(hit, cached.entries, true);
+    return null;
+  }
   if (kind === "video") {
     let cached = cinefyCacheGet("vods:all");
     if (!cached?.entries?.length) {
@@ -1605,9 +1668,10 @@ async function fetchManifestWithCinefy(url, env, fetchImpl) {
   const response = await fetchStaticAsset(url, env, fetchImpl);
   try {
     const manifest = await response.clone().json();
-    manifest.version = "1.9.0";
+    manifest.version = "1.10.0";
     manifest.idPrefixes = Array.from(
-      new Set([...(manifest.idPrefixes || []), "cinefy_", "cinefy_video_"])
+      new Set([...(manifest.idPrefixes || []), "cinefy_", "cinefy_video_",
+        "cinefy_serie_"])
     );
     const { series, channels } = await cinefySeriesForManifest(env, fetchImpl);
     const extra = [
@@ -1633,10 +1697,11 @@ async function fetchManifestWithCinefy(url, env, fetchImpl) {
     const baseTypes = (manifest.types || []).filter(t =>
       t !== "movie" && t !== "Cinefy" && t !== "series" &&
       !String(t).startsWith("Cinefy - "));
-    // "series" sempre declarado (idPrefixes limita aos cinefy_video_*):
-    // detalhe de episódio responde nesse type e o cliente só chama
-    // meta/stream dele se o manifesto declarar. Catálogos seguem no
-    // Tipo por canal, sem catálogo "series".
+    // "series" sempre declarado: card/meta de série (ID estável
+    // cinefy_serie_*) e stream de episódio (cinefy_video_*) respondem
+    // nesse type e o cliente só chama meta/stream se o manifesto
+    // declarar. Catálogos seguem no Tipo por canal, sem catálogo
+    // "series" — os cards de série vivem dentro deles.
     manifest.types = Array.from(new Set([
       ...baseTypes, "live", "series",
       ...(channels.length ? channels.map(c => c.type) : ["Cinefy"])
@@ -1719,13 +1784,16 @@ function parseCinefyCatalogRoute(pathname) {
 }
 function parseCinefyItemRoute(pathname, resource) {
   const match = pathname.match(
-    new RegExp(`^/${resource}/([^/]+)/cinefy_(video_)?([A-Za-z0-9_-]+)\\.json$`, "i"));
+    new RegExp(`^/${resource}/([^/]+)/cinefy_(video_|serie_)?([A-Za-z0-9_-]+)\\.json$`, "i"));
   if (!match) return null;
   const type = decodePathSegment(match[1]);
-  // "series": detalhe/stream de episódio (meta type series). Catálogo
-  // continua só nos types por canal (parseCinefyCatalogRoute).
+  // "series": card/meta de série (cinefy_serie_*) e stream de episódio
+  // (cinefy_video_*). Catálogo continua só nos types por canal
+  // (parseCinefyCatalogRoute). Rotas legadas por episódio/canal seguem.
   if (!isCinefyType(type) && type !== "series") return null;
-  return { type, kind: match[2] ? "video" : "creator", id: match[3] };
+  const kind = match[2] === "video_" ? "video"
+    : match[2] === "serie_" ? "series" : "creator";
+  return { type, kind, id: match[3] };
 }
 
 export async function handleRequest(request, env = {}, fetchImpl = fetch) {
@@ -1821,6 +1889,11 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
   }
 
   const cinefyStreamRoute = parseCinefyItemRoute(url.pathname, "stream");
+  if (cinefyStreamRoute && cinefyStreamRoute.kind === "series") {
+    // Stream é por episódio (cinefy_video_*); ID de série não toca.
+    return jsonResponse({ streams: [] }, 200,
+      { "Cache-Control": "no-store, max-age=0" });
+  }
   if (cinefyStreamRoute) {
     try {
       const body = await getCinefyStreams(cinefyStreamRoute.kind,
