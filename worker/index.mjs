@@ -34,7 +34,7 @@ const KICK_HEADERS = {
   "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
   Origin: "https://kick.com",
   Referer: "https://kick.com/",
-  "User-Agent": "Mozilla/5.0 (compatible; Stremio-Kick-Addon/1.4)"
+  "User-Agent": "Mozilla/5.0 (compatible; Stremio-Kick-Addon/1.5)"
 };
 
 function jsonResponse(body, status = 200, headers = {}) {
@@ -239,7 +239,7 @@ function cinefyHeaders(token = "") {
     "Accept-Language": "pt-BR,pt;q=0.9",
     Origin: CINEFY_WEB_BASE,
     Referer: `${CINEFY_WEB_BASE}/`,
-    "User-Agent": "Mozilla/5.0 (compatible; Stremio-Kick-Addon/1.4)"
+    "User-Agent": "Mozilla/5.0 (compatible; Stremio-Kick-Addon/1.5)"
   };
   if (token) {
     headers.Authorization = `Bearer ${token}`;
@@ -446,7 +446,8 @@ function imageUrl(value) {
   const out = String(raw || "").trim();
   if (/^https?:\/\//i.test(out)) return out;
   if (out.startsWith("//")) return `https:${out}`;
-  if (out.startsWith("/")) return `${CINEFY_WEB_BASE}${out}`;
+  if (out.startsWith("/")) return `https://cdn.cinefy.gg${out}`;
+  if (/^(videos|assets)\//.test(out)) return `https://cdn.cinefy.gg/${out}`;
   return "";
 }
 
@@ -461,6 +462,7 @@ function normalizeCreator(input) {
   );
   return {
     id,
+    slug: text(creator.slug || creator.username || input.slug || input.username),
     name,
     poster: imageUrl(creator.avatar || creator.image || creator.logo || input.avatar),
     background: imageUrl(creator.banner || creator.background || input.banner),
@@ -468,21 +470,29 @@ function normalizeCreator(input) {
   };
 }
 
-function normalizeVideo(input) {
+function normalizeVideo(input, fallbackCreator = null) {
   if (!input || typeof input !== "object") return null;
   const video = input.video || input;
   const id = text(video.id || input.id);
   if (!id) return null;
-  const creator = normalizeCreator(video.creator || video.user || video.channel || {});
-  const live = video.type === "live" || video.isLive === true || video.live === true;
+  const creator = normalizeCreator(video.creator || video.author || video.user || video.channel || {}) || fallbackCreator;
+  const live = video.type === "live" || video.isLive === true || video.live === true ||
+    video.visibility === "live" || Boolean(video.liveStartedAt && !video.liveEndedAt);
+  const media = video.media || {};
+  const published = video.publishedAt || video.createdAt || video.uploadedAt || video.date || "";
+  const date = published ? new Date(published) : null;
+  const validDate = date && !Number.isNaN(date.getTime()) ? date : null;
   return {
     id,
     live,
-    name: text(video.title || video.name, creator?.name || "Cinefy"),
-    poster: imageUrl(video.thumbnail || video.thumb || video.poster || video.image) || creator?.poster || "",
-    background: imageUrl(video.banner || video.background) || creator?.background || "",
-    description: text(video.description, creator ? `Canal ${creator.name}` : "Vídeo Cinefy"),
+    name: text(video.title || media.title || video.name, creator?.name || "Cinefy"),
+    poster: imageUrl(video.thumbnail || video.thumb || video.poster || video.cover || media.poster || video.image) || creator?.poster || "",
+    background: imageUrl(video.banner || video.background || media.backdrop) || creator?.background || "",
+    description: text(video.description || media.overview, creator ? `Canal ${creator.name}` : "Vídeo Cinefy"),
     creatorName: creator?.name || "",
+    creatorId: creator?.id || text(video.authorId || video.creatorId),
+    publishedAt: validDate ? validDate.toISOString() : "",
+    releaseInfo: validDate ? String(validDate.getUTCFullYear()) : text(video.releaseInfo || media.releaseYear),
     viewers: Number(video.viewers || video.viewerCount || video.views || 0) || 0,
     raw: video
   };
@@ -504,99 +514,119 @@ function creatorMeta(creator) {
 function videoMeta(video) {
   return {
     id: `cinefy_video_${video.id}`,
-    type: video.live ? "live" : "movie",
+    type: "movie",
     name: video.name,
     poster: video.poster || undefined,
     posterShape: "landscape",
-    background: video.background || undefined,
+    background: video.background || video.poster || undefined,
     description: video.description,
-    genres: ["Cinefy"]
+    releaseInfo: video.releaseInfo || undefined,
+    genres: video.creatorName ? [video.creatorName, "Cinefy"] : ["Cinefy"]
   };
+}
+
+async function getSubscribedCreators(session, token, fetchImpl) {
+  const creators = [];
+  const seen = new Set();
+  const push = input => {
+    const creator = normalizeCreator(input);
+    if (!creator) return;
+    const key = (creator.id || creator.slug || creator.name).toLowerCase();
+    if (!seen.has(key)) { seen.add(key); creators.push(creator); }
+  };
+  try {
+    const me = session.me || await fetchCinefyJson(CINEFY_VALIDATE_PATH, token, fetchImpl);
+    const user = me?.user || me?.data?.user || me?.data || me;
+    for (const sub of asArray(user?.subsMetadata?.subscriptions || user?.subscriptions)) push(sub);
+  } catch (error) {
+    console.warn("Cinefy subscriptions failed:", error.message);
+  }
+  if (!creators.length) {
+    try {
+      const feed = await fetchCinefyJson("/v1/feed/creators?perPage=50", token, fetchImpl);
+      for (const item of asArray(feed)) push(item);
+    } catch (error) {
+      console.warn("Cinefy creators feed failed:", error.message);
+    }
+  }
+  return creators;
 }
 
 async function getCinefyCatalog(env, fetchImpl, search = "") {
   const session = await ensureCinefySession(env, fetchImpl);
   if (!session.token) return { metas: [] };
   const token = session.token;
-  const cacheKey = `catalog:${search.toLowerCase()}`;
+  const cacheKey = `vods:${search.toLowerCase()}`;
   const cached = cinefyCacheGet(cacheKey);
   if (cached) return cached;
 
-  const metas = [];
+  const creators = await getSubscribedCreators(session, token, fetchImpl);
+  const videos = [];
   const seen = new Set();
-  const push = meta => {
-    if (meta && !seen.has(meta.id)) {
-      seen.add(meta.id);
-      metas.push(meta);
-    }
+  const pushVideo = (input, creator) => {
+    const video = normalizeVideo(input, creator);
+    if (!video || video.live || seen.has(video.id)) return;
+    seen.add(video.id);
+    videos.push(video);
   };
 
-  // 1) Canais assinados, a partir da validação de sessão.
-  try {
-    const me = session.me || await fetchCinefyJson(CINEFY_VALIDATE_PATH, token, fetchImpl);
-    const user = me?.user || me?.data?.user || me?.data || me;
-    const subs = asArray(user?.subsMetadata?.subscriptions || user?.subscriptions);
-    for (const sub of subs) {
-      const creator = normalizeCreator(sub);
-      if (creator) push(creatorMeta(creator));
-    }
-  } catch (error) {
-    console.warn("Cinefy session validation failed:", error.message);
-  }
-
-  // 2) Feed de criadores.
-  try {
-    const feed = await fetchCinefyJson("/v1/feed/creators?perPage=11", token, fetchImpl);
-    for (const item of asArray(feed)) {
-      const creator = normalizeCreator(item);
-      if (creator) push(creatorMeta(creator));
-    }
-  } catch (error) {
-    console.warn("Cinefy creators feed failed:", error.message);
-  }
-
-  // 3) Lives públicas (ordenadas por espectadores) e vídeos recentes.
-  for (const path of [
-    "/v1/videos?type=live&perPage=35&sortedField=viewers&sortedOrder=desc",
-    "/v1/videos?perPage=35"
-  ]) {
+  // VODs de cada canal assinado, mais recentes primeiro (author = id do criador).
+  await Promise.all(creators.map(async creator => {
+    const author = creator.id || creator.slug;
+    if (!author) return;
     try {
-      const payload = await fetchCinefyJson(path, token, fetchImpl);
+      const payload = await fetchCinefyJson(
+        `/v1/videos?perPage=50&author=${encodeURIComponent(author)}&sortedOrder=desc&collapse=true`,
+        token, fetchImpl);
+      for (const item of asArray(payload)) pushVideo(item, creator);
+    } catch (error) {
+      console.warn("Cinefy author videos failed:", error.message);
+    }
+  }));
+
+  // Fallback: se nenhum VOD veio por autor, filtra vídeos recentes pelos assinados.
+  if (!videos.length && creators.length) {
+    const keys = new Set(creators.flatMap(c =>
+      [c.id, c.slug, c.name].filter(Boolean).map(v => String(v).toLowerCase())));
+    try {
+      const payload = await fetchCinefyJson("/v1/videos?perPage=50&sortedOrder=desc", token, fetchImpl);
       for (const item of asArray(payload)) {
         const video = normalizeVideo(item);
-        if (video) push(videoMeta(video));
+        if (!video || video.live) continue;
+        const match = [video.creatorId, video.creatorName]
+          .some(v => v && keys.has(String(v).toLowerCase()));
+        if (match && !seen.has(video.id)) { seen.add(video.id); videos.push(video); }
       }
     } catch (error) {
-      console.warn("Cinefy videos failed:", error.message);
+      console.warn("Cinefy videos fallback failed:", error.message);
     }
   }
 
+  videos.sort((a, b) => String(b.publishedAt).localeCompare(String(a.publishedAt)));
   const query = search.trim().toLowerCase();
   const filtered = query
-    ? metas.filter(meta => meta.name.toLowerCase().includes(query))
-    : metas;
-  return cinefyCacheSet(cacheKey, { metas: filtered });
+    ? videos.filter(v => v.name.toLowerCase().includes(query) ||
+        v.creatorName.toLowerCase().includes(query))
+    : videos;
+  return cinefyCacheSet(cacheKey, { metas: filtered.map(videoMeta) });
 }
 
 async function getCinefyMeta(kind, id, env, fetchImpl) {
   const session = await ensureCinefySession(env, fetchImpl);
   if (!session.token) return null;
   if (kind === "video") {
-    try {
-      const payload = await fetchCinefyJson(`/v1/video/${encodeURIComponent(id)}`, session.token, fetchImpl);
-      const video = normalizeVideo(payload?.data || payload);
-      if (video) return videoMeta(video);
-    } catch (error) {
-      console.warn("Cinefy video detail failed:", error.message);
+    for (const path of [`/v1/video/${encodeURIComponent(id)}`, `/v2/videos/${encodeURIComponent(id)}`]) {
+      try {
+        const payload = await fetchCinefyJson(path, session.token, fetchImpl);
+        const video = normalizeVideo(payload?.data || payload);
+        if (video && !video.live) return videoMeta(video);
+      } catch (error) {
+        console.warn("Cinefy video detail failed:", error.message);
+      }
     }
     return { id: `cinefy_video_${id}`, type: "movie", name: "Cinefy", genres: ["Cinefy"] };
   }
-  // Canal: procura no catálogo já montado; se não achar, meta mínima válida.
-  const { metas } = await getCinefyCatalog(env, fetchImpl);
-  return (
-    metas.find(meta => meta.id === `cinefy_${id}`) ||
-    { id: `cinefy_${id}`, type: "live", name: "Cinefy", genres: ["Cinefy"] }
-  );
+  return { id: `cinefy_${id}`, type: "movie", name: "Cinefy", genres: ["Cinefy"] };
 }
 
 function extractPlaybackUrl(payload) {
@@ -651,26 +681,8 @@ async function getCinefyStreams(kind, id, env, fetchImpl) {
   if (!session.token) return { streams: [] };
   const token = session.token;
 
-  let videoId = id;
-  if (kind === "creator") {
-    // Canal: acha a live atual do criador na lista de lives públicas.
-    try {
-      const payload = await fetchCinefyJson(
-        "/v1/videos?type=live&perPage=35&sortedField=viewers&sortedOrder=desc",
-        token,
-        fetchImpl
-      );
-      const live = asArray(payload)
-        .map(normalizeVideo)
-        .find(video => video && video.live &&
-          text(video.raw?.creator?.id || video.raw?.user?.id || video.raw?.creatorId) === id);
-      if (!live) return { streams: [] };
-      videoId = live.id;
-    } catch (error) {
-      console.warn("Cinefy live lookup failed:", error.message);
-      return { streams: [] };
-    }
-  }
+  const videoId = id;
+  if (kind === "creator") return { streams: [] };
 
   const playbackUrl = await resolveCinefyPlayback(videoId, token, fetchImpl);
   if (!playbackUrl) return { streams: [] };
@@ -685,9 +697,9 @@ async function getCinefyStreams(kind, id, env, fetchImpl) {
 }
 
 const CINEFY_CATALOG = {
-  type: "live",
-  id: "cinefy_live",
-  name: "Cinefy - Ao Vivo",
+  type: "movie",
+  id: "cinefy_vods",
+  name: "Cinefy - VODs assinados",
   extra: [{ name: "search", isRequired: false }]
 };
 
@@ -696,11 +708,13 @@ async function fetchManifestWithCinefy(url, env, fetchImpl) {
   try {
     const manifest = await response.clone().json();
     manifest.types = Array.from(new Set([...(manifest.types || []), "live", "movie"]));
+    manifest.version = "1.5.0";
     manifest.idPrefixes = Array.from(
       new Set([...(manifest.idPrefixes || []), "cinefy_", "cinefy_video_"])
     );
     manifest.catalogs = [
-      ...(manifest.catalogs || []).filter(catalog => catalog.id !== CINEFY_CATALOG.id),
+      ...(manifest.catalogs || []).filter(catalog =>
+        catalog.id !== CINEFY_CATALOG.id && catalog.id !== "cinefy_live"),
       CINEFY_CATALOG
     ];
     return jsonResponse(manifest, 200, { "Cache-Control": "no-store, max-age=0" });
@@ -779,10 +793,10 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
     }
   }
 
-  // Catálogo Cinefy: /catalog/live/cinefy_live.json e
-  // /catalog/live/cinefy_live/search=<termo>.json (formato de extra do Stremio)
+  // Catálogo Cinefy (VODs assinados): /catalog/movie/cinefy_vods.json;
+  // rota antiga cinefy_live responde os mesmos VODs p/ instalações antigas.
   const cinefyCatalogMatch = url.pathname.match(
-    /^\/catalog\/live\/cinefy_live(?:\/search=([^/]+))?\.json$/i
+    /^\/catalog\/(?:movie|live)\/cinefy_(?:vods|live)(?:\/search=([^/]+))?\.json$/i
   );
   if (cinefyCatalogMatch) {
     const search = cinefyCatalogMatch[1]
