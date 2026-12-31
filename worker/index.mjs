@@ -170,7 +170,7 @@ function cinefyChannelMeta(channel, manifestUrl = "", entries = null) {
     posterShape: channel.background || !channel.poster ? "landscape" : "square",
     background: channel.background || channel.poster || undefined,
     description: [
-      `Canal seguido no Cinefy: ${channel.name}. Aqui dentro, Temporada 1 = séries do canal, 2 = filmes, 3 = outros. Para ver em listas, use Todos/Séries/Filmes/Outros com o filtro ${channel.name}.`,
+      `Canal seguido no Cinefy: ${channel.name}. Para assistir, use as abas Todos, Séries, Filmes ou Outros com o filtro ${channel.name}.`,
       channel.bio && channel.bio !== "Canal Cinefy" ? channel.bio : "",
       `${channel.count || 0} vídeos`,
       seriesNames.length ? `Séries: ${seriesNames.slice(0, 12).join(", ")}` : "",
@@ -178,8 +178,11 @@ function cinefyChannelMeta(channel, manifestUrl = "", entries = null) {
       channel.hasOther ? `${channel.otherCount} em Outros` : "",
     ].filter(Boolean).join(" · "),
     genres: [channel.name, "Cinefy"],
-    links,
-    videos: entries ? cinefyChannelVideos(channel, entries) : undefined
+    links
+    // Sem videos[] (decisão do Luciano em 31/12/2026): o card do
+    // canal é só a introdução dele; o conteúdo se vê nas listas
+    // Todos/Séries/Filmes/Outros com o filtro do canal. Com
+    // temporadas dentro, confundia com uma série.
   };
 }
 // Criador extra já resolvido (slug -> creator normalizado), só memória
@@ -3272,6 +3275,17 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
       series: channelSeries, filmesCount, hasFilmes: filmesCount > 0,
       otherCount, hasOther: otherCount > 0 });
   }
+  // Montagem parcial (página falhou/truncou no meio) NÃO substitui
+  // um cache completo anterior: era isso que fazia série sumir do
+  // app por minutos (ex.: Naruto clássico, 31/12/2026). Sem cache
+  // anterior, serve o parcial mesmo — melhor que nada.
+  const previous = cinefyCacheGet(cacheKey);
+  if (cinefyCatalogDebug.listing_truncated > 0 && previous?.entries?.length &&
+      entries.length < previous.entries.length) {
+    cinefyCatalogDebug.reason = "montagem_parcial_mantido_cache_anterior";
+    return sliceCatalog(previous, search, skipCount, seriesSlugFilter,
+      channelSlugFilter, catalogKind, origin, genreFilter, catalogMode);
+  }
   const full = cinefyCacheSet(cacheKey, { entries, series, channels });
   cinefyCatalogDebug.metas_count = entries.length;
   cinefyCatalogDebug.at = new Date().toISOString();
@@ -3769,7 +3783,7 @@ async function fetchManifestWithCinefy(url, env, fetchImpl, ctx = null) {
   const response = await fetchStaticAsset(url, env, fetchImpl);
   try {
     const manifest = await response.clone().json();
-    manifest.version = "1.14.5";
+    manifest.version = "1.14.6";
     manifest.idPrefixes = Array.from(
       new Set([...(manifest.idPrefixes || []), "cinefy_", "cinefy_video_",
         "cinefy_serie_", "cinefy_canal_"])
