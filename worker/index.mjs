@@ -784,7 +784,7 @@ function seriesSlug(name) {
 function extractSeriesName(title) {
   const segments = String(title || "").split(/[│|]/).map(x => x.trim()).filter(Boolean);
   if (!segments.length) return "Outros";
-  const isEpisode = seg => /^(epis[oó]dios?|eps?\.?|cap[ií]tulos?|parte|temporada)\b/i.test(seg) ||
+  const isEpisode = seg => /^(epis[oó]dios?|eps?\.?|cap[ií]tulos?|parte|temporada|season|arco|fase)\b/i.test(seg) ||
     /\bepis[oó]dios?\s*\d/i.test(seg);
   const candidates = segments.filter(seg => !isEpisode(seg));
   if (!candidates.length) return "Outros";
@@ -796,7 +796,24 @@ function extractSeriesName(title) {
   return cleanSeriesName(chosen);
 }
 function cleanSeriesName(name) {
-  return String(name || "").replace(/\s+/g, " ").replace(/[!¡]+$/g, "").trim() || "Outros";
+  return String(name || "").replace(/\s+/g, " ")
+    .replace(/[\s\-–—:]+(temporada|season|parte)\s*\d{1,2}\s*$/i, "")
+    .replace(/[!¡]+$/g, "").trim() || "Outros";
+}
+// Temporada explícita no título: "Temporada 2", "Season 2", "Parte 2",
+// "T2", "S02E05". Sem marcador, null (a fase decide — ver assignSeasons).
+function extractSeasonNumber(title) {
+  const text = String(title || "");
+  const patterns = [
+    /(?:temporada|season|parte|fase)\s*[:#]?\s*(\d{1,2})\b/i,
+    /\bs(\d{1,2})e\d{1,3}\b/i,
+    /\bt(\d{1,2})\b/i
+  ];
+  for (const pattern of patterns) {
+    const match = text.match(pattern);
+    if (match) return Number(match[1]);
+  }
+  return null;
 }
 // Número do episódio a partir do título: "Episódios 29 a 31" -> 29,
 // "Episódio 220" -> 220, "Episódios 499 a 500" -> 499 (primeiro número).
@@ -804,6 +821,7 @@ function cleanSeriesName(name) {
 function extractEpisodeNumber(title) {
   const text = String(title || "");
   const patterns = [
+    /\bs\d{1,2}e(\d{1,3})\b/i,
     /epis[oó]dios?\s*[:#]?\s*(\d{1,4})\b/i,
     /\beps?\.?\s*[:#]?\s*(\d{1,4})\b/i,
     /cap[ií]tulos?\s*[:#]?\s*(\d{1,4})\b/i,
@@ -819,6 +837,8 @@ function extractEpisodeNumber(title) {
 // sem número vai para o fim, mantendo a ordem por data (mais recente
 // primeiro, como no catálogo "Todos"). Empate de episódio idem.
 function compareEpisodeOrder(a, b) {
+  const sa = a.season || 1, sb = b.season || 1;
+  if (sa !== sb) return sa - sb;
   const ea = a.episode, eb = b.episode;
   if (ea != null && eb != null && ea !== eb) return ea - eb;
   if (ea != null && eb == null) return -1;
@@ -841,6 +861,10 @@ function groupSeries(videos) {
     }
     byKey.get(key).count += 1;
     v.seriesName = name; v.seriesSlug = slug;
+    // Fase original do título antes da fusão de franquia: é ela que
+    // separa as temporadas (ex.: "Naruto" clássico x "Naruto Shippuden").
+    v.rawSeriesName = name; v.rawSeriesSlug = slug;
+    v.seasonHint = extractSeasonNumber(v.name);
   }
   // Funde slug mais longo no mais curto quando é prefixo com hífen,
   // somente dentro do mesmo canal.
@@ -864,9 +888,53 @@ function groupSeries(videos) {
       byKey.delete(key);
     }
   }
+  assignSeasons(videos);
   return [...byKey.values()].sort((a, b) =>
     a.channelName.localeCompare(b.channelName) || b.count - a.count ||
     a.name.localeCompare(b.name));
+}
+// Temporadas dentro de cada série agrupada (por canal):
+// - marcador explícito no título ("Temporada 2", "Parte 2", "T2",
+//   "S02E05") vira o número da temporada;
+// - sem marcador, a fase do título separa: o nome-base da franquia é a
+//   1ª temporada e cada fase fundida (ex.: "Naruto Shippuden" dentro de
+//   "Naruto") vira a temporada seguinte, na ordem em que aparece;
+// - série sem marcador nem fase: tudo temporada 1, como antes.
+function assignSeasons(videos) {
+  const groups = new Map();
+  for (const v of videos) {
+    const key = `${v.creatorSlug || "canal"}:${v.seriesSlug}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(v);
+  }
+  for (const group of groups.values()) {
+    const phaseOrder = [];
+    for (const v of group) {
+      const phase = v.rawSeriesSlug || v.seriesSlug;
+      if (!phaseOrder.includes(phase)) phaseOrder.push(phase);
+    }
+    // Nome-base (slug da série agrupada) primeiro; demais fases pela
+    // publicação mais antiga de cada uma (ordem cronológica da franquia).
+    const phaseFirstSeen = phase => group
+      .filter(v => (v.rawSeriesSlug || v.seriesSlug) === phase)
+      .map(v => String(v.publishedAt || "9999")).sort()[0] || "9999";
+    phaseOrder.sort((a, b) =>
+      ((a === group[0].seriesSlug ? 0 : 1) - (b === group[0].seriesSlug ? 0 : 1)) ||
+      phaseFirstSeen(a).localeCompare(phaseFirstSeen(b)));
+    const hasExplicit = group.some(v => v.seasonHint != null);
+    for (const v of group) {
+      if (v.seasonHint != null) {
+        v.season = v.seasonHint;
+        v.seasonLabel = `Temporada ${v.seasonHint}`;
+      } else if (hasExplicit) {
+        v.season = 1;
+        v.seasonLabel = "Temporada 1";
+      } else {
+        v.season = phaseOrder.indexOf(v.rawSeriesSlug || v.seriesSlug) + 1;
+        v.seasonLabel = v.rawSeriesName || v.seriesName || "";
+      }
+    }
+  }
 }
 
 function videoMeta(video) {
@@ -1146,7 +1214,8 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
   const entries = videos.map(v => ({ meta: videoMeta(v), seriesSlug: v.seriesSlug,
     catalogSeriesSlug: v.catalogSeriesSlug, seriesName: v.seriesName || "",
     videoId: v.id,
-    episode: extractEpisodeNumber(v.name), publishedAt: v.publishedAt || "",
+    episode: extractEpisodeNumber(v.name), season: v.season || 1,
+    seasonLabel: v.seasonLabel || "", publishedAt: v.publishedAt || "",
     creatorName: v.creatorName || "",
     creatorSlug: v.creatorSlug || seriesSlug(v.creatorName || "") || "canal",
     searchText: `${v.name} ${v.creatorName} ${v.seriesName}`.toLowerCase() }));
@@ -1242,18 +1311,26 @@ function enrichMetaWithQueue(entry, entries, forceSeries = false) {
     // Nome da série no detalhe; episódio aberto via defaultVideoId.
     name: entry.seriesName || entry.meta.name,
     behaviorHints: { defaultVideoId: entry.meta.id },
-    videos: queue.map((e, i) => ({
-      id: e.meta.id,
-      title: e.meta.name,
-      // Posição sequencial garante a ordem da fila mesmo com faixas
-      // sobrepostas no título ("Episódios 1 a 9", "2 a 3"...); o número
-      // real continua no título.
-      season: 1,
-      episode: i + 1,
-      released: e.publishedAt || undefined,
-      thumbnail: e.meta.poster || undefined,
-      overview: e.meta.description || undefined
-    }))
+    videos: (() => {
+      const perSeason = new Map();
+      return queue.map(e => {
+        const season = e.season || 1;
+        // Posição sequencial dentro da temporada garante a ordem da
+        // fila mesmo com faixas sobrepostas no título ("Episódios 1 a
+        // 9", "2 a 3"...); o número real continua no título.
+        const episode = (perSeason.get(season) || 0) + 1;
+        perSeason.set(season, episode);
+        return {
+          id: e.meta.id,
+          title: e.meta.name,
+          season,
+          episode,
+          released: e.publishedAt || undefined,
+          thumbnail: e.meta.poster || undefined,
+          overview: e.meta.description || undefined
+        };
+      });
+    })()
   };
 }
 
