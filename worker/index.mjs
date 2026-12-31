@@ -1,5 +1,18 @@
 const DEFAULT_STATIC_BASE = "https://marcosl84.github.io/stremio-kick-addon";
 const KICK_API_BASE = "https://kick.com/api/v2/channels";
+const CINEFY_API_BASE = "https://api.cinefy.gg";
+const CINEFY_WEB_BASE = "https://cinefy.gg";
+const CINEFY_VALIDATE_PATH =
+  "/v2/auth/@me?platform=web&platformLang=pt-BR&platformTimeZone=America%2FSao_Paulo";
+const CINEFY_CACHE_MS = 30_000;
+const CINEFY_SESSION_VALID_MS = 5 * 60_000;
+const CINEFY_LOGIN_COOLDOWN_MS = 5 * 60_000;
+const CINEFY_LOGIN_PATH = "/v2/auth/login";
+// Sessão obtida por login automático, só em memória do isolate (nunca em código/log).
+let cinefySession = { token: "", at: 0, validatedAt: 0, me: null };
+let cinefyLoginCooldownUntil = 0;
+// Cache curto em memória do isolate; nunca guarda o token, só respostas públicas já normalizadas.
+const cinefyCache = new Map();
 const KICK_HEADERS = {
   Accept: "application/json, text/plain, */*",
   "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
@@ -187,6 +200,406 @@ async function getKickStreams(slug, fetchImpl) {
   return { streams };
 }
 
+// ---------------------------------------------------------------------------
+// Cinefy (integrado ao mesmo Worker; login automático com segredos
+// CINEFY_EMAIL/CINEFY_PASSWORD, ou token manual opcional CINEFY_TOKEN)
+// Sem sessão: catálogo retorna metas vazias e stream retorna streams vazios,
+// sem afetar Kick/Twitch.
+// ---------------------------------------------------------------------------
+
+function cinefyManualToken(env) {
+  return String(env?.CINEFY_TOKEN || "").trim().replace(/^Bearer\s+/i, "");
+}
+function cinefyCredentials(env) {
+  return { email: String(env?.CINEFY_EMAIL || "").trim(), password: String(env?.CINEFY_PASSWORD || "") };
+}
+function cinefyConfigured(env) {
+  const c = cinefyCredentials(env);
+  return Boolean((c.email && c.password) || cinefyManualToken(env));
+}
+function cinefyHeaders(token = "") {
+  const headers = {
+    Accept: "application/json",
+    "Accept-Language": "pt-BR,pt;q=0.9",
+    Origin: CINEFY_WEB_BASE,
+    Referer: `${CINEFY_WEB_BASE}/`,
+    "User-Agent": "Mozilla/5.0 (compatible; Stremio-Kick-Addon/1.4)"
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+    headers.Cookie = `token=${token}`;
+  }
+  return headers;
+}
+async function fetchCinefyJson(path, token, fetchImpl) {
+  const response = await fetchImpl(`${CINEFY_API_BASE}${path}`, { headers: cinefyHeaders(token) });
+  if (!response.ok) {
+    const error = new Error(`Cinefy API returned HTTP ${response.status}`);
+    error.status = response.status;
+    throw error;
+  }
+  return response.json();
+}
+function extractLoginToken(response, payload) {
+  const cookies = typeof response.headers.getSetCookie === "function"
+    ? response.headers.getSetCookie()
+    : [response.headers.get("set-cookie") || ""];
+  for (const cookie of cookies) {
+    const match = String(cookie).match(/(?:^|[,;]\s*)token=([^;,\s]+)/i);
+    if (match) { try { return decodeURIComponent(match[1]); } catch { return match[1]; } }
+  }
+  const candidates = [payload?.token, payload?.accessToken, payload?.access_token,
+    payload?.data?.token, payload?.data?.accessToken, payload?.data?.access_token];
+  for (const c of candidates) if (typeof c === "string" && c.trim()) return c.trim().replace(/^Bearer\s+/i, "");
+  return "";
+}
+async function cinefyLogin(env, fetchImpl) {
+  const { email, password } = cinefyCredentials(env);
+  if (!email || !password || Date.now() < cinefyLoginCooldownUntil) return "";
+  try {
+    const response = await fetchImpl(`${CINEFY_API_BASE}${CINEFY_LOGIN_PATH}`, {
+      method: "POST",
+      headers: { ...cinefyHeaders(), "Content-Type": "application/json" },
+      body: JSON.stringify({ email, password })
+    });
+    let payload = null;
+    try { payload = await response.clone().json(); } catch { /* sessão pode vir só no cookie */ }
+    const token = response.ok ? extractLoginToken(response, payload) : "";
+    if (!token) throw new Error(`Cinefy login returned HTTP ${response.status}`);
+    cinefySession = { token, at: Date.now(), validatedAt: 0, me: null };
+    return token;
+  } catch (error) {
+    cinefyLoginCooldownUntil = Date.now() + CINEFY_LOGIN_COOLDOWN_MS;
+    console.warn("Cinefy automatic login failed:", error.message);
+    return "";
+  }
+}
+// Garante sessão válida: cache do isolate -> token manual -> login automático (1x/requisição).
+// Retorna { token, me, valid } ; valid=null quando não deu para confirmar (rede/5xx).
+async function ensureCinefySession(env, fetchImpl) {
+  if (!cinefyConfigured(env)) return { token: "", me: null, valid: null };
+  const now = Date.now();
+  if (cinefySession.token && now - cinefySession.validatedAt < CINEFY_SESSION_VALID_MS) {
+    return { token: cinefySession.token, me: cinefySession.me, valid: true };
+  }
+  let candidate = cinefySession.token || cinefyManualToken(env);
+  let loginTried = false;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (!candidate) {
+      if (loginTried) break;
+      loginTried = true;
+      candidate = await cinefyLogin(env, fetchImpl);
+      if (!candidate) return { token: "", me: null, valid: false };
+    }
+    try {
+      const me = await fetchCinefyJson(CINEFY_VALIDATE_PATH, candidate, fetchImpl);
+      cinefySession = { token: candidate, at: cinefySession.at || now, validatedAt: Date.now(), me };
+      return { token: candidate, me, valid: true };
+    } catch (error) {
+      if (error.status !== 401 && error.status !== 403) {
+        return { token: candidate, me: null, valid: null };
+      }
+      if (cinefySession.token === candidate) cinefySession = { token: "", at: 0, validatedAt: 0, me: null };
+      candidate = "";
+      if (loginTried) return { token: "", me: null, valid: false };
+    }
+  }
+  return { token: "", me: null, valid: false };
+}
+
+function cinefyCacheGet(key) {
+  const hit = cinefyCache.get(key);
+  if (!hit || Date.now() - hit.at > CINEFY_CACHE_MS) return null;
+  return hit.value;
+}
+
+function cinefyCacheSet(key, value) {
+  cinefyCache.set(key, { at: Date.now(), value });
+  return value;
+}
+
+function asArray(value) {
+  if (Array.isArray(value)) return value;
+  if (value && Array.isArray(value.data)) return value.data;
+  if (value && Array.isArray(value.items)) return value.items;
+  if (value && Array.isArray(value.results)) return value.results;
+  return [];
+}
+
+function text(value, fallback = "") {
+  const out = String(value ?? "").replace(/\s+/g, " ").trim();
+  return out || fallback;
+}
+
+function imageUrl(value) {
+  const raw = typeof value === "string" ? value : value?.url || value?.src || "";
+  const out = String(raw || "").trim();
+  if (/^https?:\/\//i.test(out)) return out;
+  if (out.startsWith("//")) return `https:${out}`;
+  if (out.startsWith("/")) return `${CINEFY_WEB_BASE}${out}`;
+  return "";
+}
+
+function normalizeCreator(input) {
+  if (!input || typeof input !== "object") return null;
+  const creator = input.creator || input.user || input.channel || input;
+  const id = text(creator.id || input.id || creator.slug || input.slug);
+  if (!id) return null;
+  const name = text(
+    creator.displayName || creator.name || creator.username || creator.slug || input.username,
+    "Cinefy"
+  );
+  return {
+    id,
+    name,
+    poster: imageUrl(creator.avatar || creator.image || creator.logo || input.avatar),
+    background: imageUrl(creator.banner || creator.background || input.banner),
+    description: text(creator.description || input.description, "Canal Cinefy")
+  };
+}
+
+function normalizeVideo(input) {
+  if (!input || typeof input !== "object") return null;
+  const video = input.video || input;
+  const id = text(video.id || input.id);
+  if (!id) return null;
+  const creator = normalizeCreator(video.creator || video.user || video.channel || {});
+  const live = video.type === "live" || video.isLive === true || video.live === true;
+  return {
+    id,
+    live,
+    name: text(video.title || video.name, creator?.name || "Cinefy"),
+    poster: imageUrl(video.thumbnail || video.thumb || video.poster || video.image) || creator?.poster || "",
+    background: imageUrl(video.banner || video.background) || creator?.background || "",
+    description: text(video.description, creator ? `Canal ${creator.name}` : "Vídeo Cinefy"),
+    creatorName: creator?.name || "",
+    viewers: Number(video.viewers || video.viewerCount || video.views || 0) || 0,
+    raw: video
+  };
+}
+
+function creatorMeta(creator) {
+  return {
+    id: `cinefy_${creator.id}`,
+    type: "live",
+    name: creator.name,
+    poster: creator.poster || undefined,
+    posterShape: "square",
+    background: creator.background || undefined,
+    description: creator.description,
+    genres: ["Cinefy"]
+  };
+}
+
+function videoMeta(video) {
+  return {
+    id: `cinefy_video_${video.id}`,
+    type: video.live ? "live" : "movie",
+    name: video.name,
+    poster: video.poster || undefined,
+    posterShape: "landscape",
+    background: video.background || undefined,
+    description: video.description,
+    genres: ["Cinefy"]
+  };
+}
+
+async function getCinefyCatalog(env, fetchImpl, search = "") {
+  const session = await ensureCinefySession(env, fetchImpl);
+  if (!session.token) return { metas: [] };
+  const token = session.token;
+  const cacheKey = `catalog:${search.toLowerCase()}`;
+  const cached = cinefyCacheGet(cacheKey);
+  if (cached) return cached;
+
+  const metas = [];
+  const seen = new Set();
+  const push = meta => {
+    if (meta && !seen.has(meta.id)) {
+      seen.add(meta.id);
+      metas.push(meta);
+    }
+  };
+
+  // 1) Canais assinados, a partir da validação de sessão.
+  try {
+    const me = session.me || await fetchCinefyJson(CINEFY_VALIDATE_PATH, token, fetchImpl);
+    const user = me?.user || me?.data?.user || me?.data || me;
+    const subs = asArray(user?.subsMetadata?.subscriptions || user?.subscriptions);
+    for (const sub of subs) {
+      const creator = normalizeCreator(sub);
+      if (creator) push(creatorMeta(creator));
+    }
+  } catch (error) {
+    console.warn("Cinefy session validation failed:", error.message);
+  }
+
+  // 2) Feed de criadores.
+  try {
+    const feed = await fetchCinefyJson("/v1/feed/creators?perPage=11", token, fetchImpl);
+    for (const item of asArray(feed)) {
+      const creator = normalizeCreator(item);
+      if (creator) push(creatorMeta(creator));
+    }
+  } catch (error) {
+    console.warn("Cinefy creators feed failed:", error.message);
+  }
+
+  // 3) Lives públicas (ordenadas por espectadores) e vídeos recentes.
+  for (const path of [
+    "/v1/videos?type=live&perPage=35&sortedField=viewers&sortedOrder=desc",
+    "/v1/videos?perPage=35"
+  ]) {
+    try {
+      const payload = await fetchCinefyJson(path, token, fetchImpl);
+      for (const item of asArray(payload)) {
+        const video = normalizeVideo(item);
+        if (video) push(videoMeta(video));
+      }
+    } catch (error) {
+      console.warn("Cinefy videos failed:", error.message);
+    }
+  }
+
+  const query = search.trim().toLowerCase();
+  const filtered = query
+    ? metas.filter(meta => meta.name.toLowerCase().includes(query))
+    : metas;
+  return cinefyCacheSet(cacheKey, { metas: filtered });
+}
+
+async function getCinefyMeta(kind, id, env, fetchImpl) {
+  const session = await ensureCinefySession(env, fetchImpl);
+  if (!session.token) return null;
+  if (kind === "video") {
+    try {
+      const payload = await fetchCinefyJson(`/v1/video/${encodeURIComponent(id)}`, session.token, fetchImpl);
+      const video = normalizeVideo(payload?.data || payload);
+      if (video) return videoMeta(video);
+    } catch (error) {
+      console.warn("Cinefy video detail failed:", error.message);
+    }
+    return { id: `cinefy_video_${id}`, type: "movie", name: "Cinefy", genres: ["Cinefy"] };
+  }
+  // Canal: procura no catálogo já montado; se não achar, meta mínima válida.
+  const { metas } = await getCinefyCatalog(env, fetchImpl);
+  return (
+    metas.find(meta => meta.id === `cinefy_${id}`) ||
+    { id: `cinefy_${id}`, type: "live", name: "Cinefy", genres: ["Cinefy"] }
+  );
+}
+
+function extractPlaybackUrl(payload) {
+  const candidates = [
+    payload?.stream?.playbackUrl,
+    payload?.stream?.url,
+    payload?.stream?.hls,
+    payload?.stream?.m3u8,
+    payload?.playbackUrl,
+    payload?.url,
+    payload?.hls,
+    payload?.m3u8,
+    payload?.data?.stream?.playbackUrl,
+    payload?.data?.playbackUrl,
+    payload?.data?.url
+  ];
+  for (const candidate of candidates) {
+    const value = text(candidate);
+    if (/^https:\/\//i.test(value)) return value;
+  }
+  return "";
+}
+
+async function extractPlaybackFromWatchPage(videoId, token, fetchImpl) {
+  try {
+    const response = await fetchImpl(`${CINEFY_WEB_BASE}/watch/${encodeURIComponent(videoId)}`, {
+      headers: cinefyHeaders(token)
+    });
+    if (!response.ok) return "";
+    const html = await response.text();
+    const match = html.match(/https:\/\/[^"'\\\s]+\.m3u8[^"'\\\s]*/i);
+    return match ? match[0].replace(/\\u0026/g, "&") : "";
+  } catch (error) {
+    console.warn("Cinefy watch page failed:", error.message);
+    return "";
+  }
+}
+
+async function resolveCinefyPlayback(videoId, token, fetchImpl) {
+  try {
+    const payload = await fetchCinefyJson(`/v1/video/${encodeURIComponent(videoId)}`, token, fetchImpl);
+    const direct = extractPlaybackUrl(payload?.data || payload) || extractPlaybackUrl(payload);
+    if (direct) return direct;
+  } catch (error) {
+    console.warn("Cinefy playback lookup failed:", error.message);
+  }
+  return extractPlaybackFromWatchPage(videoId, token, fetchImpl);
+}
+
+async function getCinefyStreams(kind, id, env, fetchImpl) {
+  const session = await ensureCinefySession(env, fetchImpl);
+  if (!session.token) return { streams: [] };
+  const token = session.token;
+
+  let videoId = id;
+  if (kind === "creator") {
+    // Canal: acha a live atual do criador na lista de lives públicas.
+    try {
+      const payload = await fetchCinefyJson(
+        "/v1/videos?type=live&perPage=35&sortedField=viewers&sortedOrder=desc",
+        token,
+        fetchImpl
+      );
+      const live = asArray(payload)
+        .map(normalizeVideo)
+        .find(video => video && video.live &&
+          text(video.raw?.creator?.id || video.raw?.user?.id || video.raw?.creatorId) === id);
+      if (!live) return { streams: [] };
+      videoId = live.id;
+    } catch (error) {
+      console.warn("Cinefy live lookup failed:", error.message);
+      return { streams: [] };
+    }
+  }
+
+  const playbackUrl = await resolveCinefyPlayback(videoId, token, fetchImpl);
+  if (!playbackUrl) return { streams: [] };
+  return {
+    streams: [{
+      url: playbackUrl,
+      name: "Cinefy",
+      title: "Cinefy",
+      behaviorHints: { bingeGroup: "cinefy" }
+    }]
+  };
+}
+
+const CINEFY_CATALOG = {
+  type: "live",
+  id: "cinefy_live",
+  name: "Cinefy - Ao Vivo",
+  extra: [{ name: "search", isRequired: false }]
+};
+
+async function fetchManifestWithCinefy(url, env, fetchImpl) {
+  const response = await fetchStaticAsset(url, env, fetchImpl);
+  try {
+    const manifest = await response.clone().json();
+    manifest.types = Array.from(new Set([...(manifest.types || []), "live", "movie"]));
+    manifest.idPrefixes = Array.from(
+      new Set([...(manifest.idPrefixes || []), "cinefy_", "cinefy_video_"])
+    );
+    manifest.catalogs = [
+      ...(manifest.catalogs || []).filter(catalog => catalog.id !== CINEFY_CATALOG.id),
+      CINEFY_CATALOG
+    ];
+    return jsonResponse(manifest, 200, { "Cache-Control": "no-store, max-age=0" });
+  } catch {
+    // Se o manifesto estático não vier como JSON, devolve como está.
+    return response;
+  }
+}
+
 async function fetchStaticAsset(requestUrl, env, fetchImpl) {
   const base = new URL(env.GITHUB_PAGES_BASE || DEFAULT_STATIC_BASE);
   const target = new URL(base);
@@ -231,9 +644,81 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
   }
 
   if (url.pathname === "/health") {
-    return jsonResponse({ status: "ok", addon: "Stremio Kick Add-on" }, 200, {
-      "Cache-Control": "no-store"
-    });
+    const configured = cinefyConfigured(env);
+    let sessionValid = null;
+    if (configured) {
+      try { sessionValid = (await ensureCinefySession(env, fetchImpl)).valid; }
+      catch { sessionValid = null; }
+    }
+    return jsonResponse(
+      { status: "ok", addon: "Stremio Kick Add-on",
+        cinefy: { configured, session_valid: sessionValid } },
+      200, { "Cache-Control": "no-store" }
+    );
+  }
+
+  if (url.pathname === "/manifest.json") {
+    try {
+      return await fetchManifestWithCinefy(url, env, fetchImpl);
+    } catch (error) {
+      console.error("Static manifest request failed:", error.message);
+      return jsonResponse({ error: "Addon catalog is temporarily unavailable" }, 502, {
+        "Cache-Control": "no-store"
+      });
+    }
+  }
+
+  // Catálogo Cinefy: /catalog/live/cinefy_live.json e
+  // /catalog/live/cinefy_live/search=<termo>.json (formato de extra do Stremio)
+  const cinefyCatalogMatch = url.pathname.match(
+    /^\/catalog\/live\/cinefy_live(?:\/search=([^/]+))?\.json$/i
+  );
+  if (cinefyCatalogMatch) {
+    const search = cinefyCatalogMatch[1]
+      ? decodeURIComponent(cinefyCatalogMatch[1].replace(/\+/g, " "))
+      : url.searchParams.get("search") || "";
+    try {
+      const body = await getCinefyCatalog(env, fetchImpl, search);
+      return jsonResponse(body, 200, { "Cache-Control": "no-store, max-age=0" });
+    } catch (error) {
+      console.error("Cinefy catalog failed:", error.message);
+      return jsonResponse({ metas: [] }, 200, { "Cache-Control": "no-store, max-age=0" });
+    }
+  }
+
+  const cinefyMetaMatch = url.pathname.match(
+    /^\/meta\/(live|movie)\/cinefy_(video_)?([A-Za-z0-9_-]+)\.json$/i
+  );
+  if (cinefyMetaMatch) {
+    const kind = cinefyMetaMatch[2] ? "video" : "creator";
+    try {
+      const meta = await getCinefyMeta(kind, cinefyMetaMatch[3], env, fetchImpl);
+      if (!meta) {
+        return jsonResponse({ error: "Cinefy not configured" }, 404, {
+          "Cache-Control": "no-store, max-age=0"
+        });
+      }
+      return jsonResponse({ meta }, 200, { "Cache-Control": "no-store, max-age=0" });
+    } catch (error) {
+      console.error("Cinefy meta failed:", error.message);
+      return jsonResponse({ error: "Cinefy is temporarily unavailable" }, 502, {
+        "Cache-Control": "no-store, max-age=0"
+      });
+    }
+  }
+
+  const cinefyStreamMatch = url.pathname.match(
+    /^\/stream\/(live|movie)\/cinefy_(video_)?([A-Za-z0-9_-]+)\.json$/i
+  );
+  if (cinefyStreamMatch) {
+    const kind = cinefyStreamMatch[2] ? "video" : "creator";
+    try {
+      const body = await getCinefyStreams(kind, cinefyStreamMatch[3], env, fetchImpl);
+      return jsonResponse(body, 200, { "Cache-Control": "no-store, max-age=0" });
+    } catch (error) {
+      console.error("Cinefy stream lookup failed:", error.message);
+      return jsonResponse({ streams: [] }, 200, { "Cache-Control": "no-store, max-age=0" });
+    }
   }
 
   const streamMatch = url.pathname.match(/^\/stream\/live\/kick_([a-z0-9_-]+)\.json$/i);
