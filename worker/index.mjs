@@ -22,17 +22,18 @@ const CINEFY_SESSION_FIELDS = {
 // Sessão obtida por login automático, só em memória do isolate (nunca em código/log).
 // sessionId é o identificador gerado no login e guardado junto ao token para
 // eventual reuso nas chamadas autenticadas (só memória; nunca header/cookie/log).
-let cinefySession = { token: "", sessionId: "", at: 0, validatedAt: 0, me: null };
+let cinefySession = { token: "", cookieName: "", cookieValue: "", sessionId: "", at: 0, validatedAt: 0, me: null };
 let cinefyLoginCooldownUntil = 0;
 // Diagnóstico seguro da última tentativa de login (sem email/senha/token;
 // fields traz só os NOMES dos campos enviados, sem valores).
-let cinefyLoginAttempt = { status: null, error: null, validation: null, endpoint: null, fields: null, at: null };
+let cinefyLoginAttempt = { status: null, error: null, validation: null, endpoint: null, fields: null,
+  response_keys: null, set_cookie_names: null, token_extracted: null, cookie_extracted: null, at: null };
 // Diagnóstico seguro da última montagem do catálogo de VODs: só contagens e
 // NOMES de campos (sem valores, sem ids de usuário, sem token).
 let cinefyCatalogDebug = {
   subscriptions_count: null, subscription_keys: null, feed_creators_count: null,
   videos_by_author_counts: {}, fallback_videos_count: null, metas_count: null,
-  last_error_status: null, at: null
+  last_error_status: null, reason: null, at: null
 };
 // Cache curto em memória do isolate; nunca guarda o token, só respostas públicas já normalizadas.
 const cinefyCache = new Map();
@@ -240,7 +241,18 @@ function cinefyConfigured(env) {
   const c = cinefyCredentials(env);
   return Boolean((c.email && c.password) || cinefyManualToken(env));
 }
-function cinefyHeaders(token = "") {
+function cinefyAuth(value) {
+  if (!value) return { token: "", cookieName: "", cookieValue: "" };
+  if (typeof value === "string") return { token: value, cookieName: "", cookieValue: "" };
+  return { token: value.token || "", cookieName: value.cookieName || "",
+    cookieValue: value.cookieValue || "" };
+}
+function cinefyHasAuth(value) {
+  const auth = cinefyAuth(value);
+  return Boolean(auth.token || (auth.cookieName && auth.cookieValue));
+}
+function cinefyHeaders(value = "") {
+  const auth = cinefyAuth(value);
   const headers = {
     Accept: "application/json",
     "Accept-Language": "pt-BR,pt;q=0.9",
@@ -248,9 +260,11 @@ function cinefyHeaders(token = "") {
     Referer: `${CINEFY_WEB_BASE}/`,
     "User-Agent": "Mozilla/5.0 (compatible; Stremio-Kick-Addon/1.5)"
   };
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
-    headers.Cookie = `token=${token}`;
+  if (auth.token) headers.Authorization = `Bearer ${auth.token}`;
+  if (auth.cookieName && auth.cookieValue) {
+    headers.Cookie = `${auth.cookieName}=${auth.cookieValue}`;
+  } else if (auth.token) {
+    headers.Cookie = `token=${auth.token}`;
   }
   return headers;
 }
@@ -263,18 +277,91 @@ async function fetchCinefyJson(path, token, fetchImpl) {
   }
   return response.json();
 }
-function extractLoginToken(response, payload) {
-  const cookies = typeof response.headers.getSetCookie === "function"
-    ? response.headers.getSetCookie()
-    : [response.headers.get("set-cookie") || ""];
-  for (const cookie of cookies) {
-    const match = String(cookie).match(/(?:^|[,;]\s*)token=([^;,\s]+)/i);
-    if (match) { try { return decodeURIComponent(match[1]); } catch { return match[1]; } }
+const CINEFY_TOKEN_FIELDS = ["token", "accessToken", "access_token", "authToken", "jwt", "sessionToken"];
+const CINEFY_COOKIE_NAMES = ["token", "auth", "session", "access_token"];
+function safeKeyName(value) {
+  return String(value || "").replace(/[^\w.\-]/g, "").slice(0, 60);
+}
+// Só NOMES de campos do JSON de login (topo + um nível em data/user/session),
+// nunca valores — p/ diagnosticar onde a sessão vem na resposta 200.
+function loginResponseKeys(payload) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  const keys = Object.keys(payload).map(safeKeyName).filter(Boolean);
+  for (const parent of ["data", "user", "session"]) {
+    const child = payload[parent];
+    if (child && typeof child === "object" && !Array.isArray(child)) {
+      for (const key of Object.keys(child)) {
+        const safe = safeKeyName(key);
+        if (safe) keys.push(`${parent}.${safe}`);
+      }
+    }
   }
-  const candidates = [payload?.token, payload?.accessToken, payload?.access_token,
-    payload?.data?.token, payload?.data?.accessToken, payload?.data?.access_token];
-  for (const c of candidates) if (typeof c === "string" && c.trim()) return c.trim().replace(/^Bearer\s+/i, "");
+  return keys.slice(0, 60);
+}
+function parseSetCookies(response) {
+  const raw = typeof response.headers.getSetCookie === "function"
+    ? response.headers.getSetCookie()
+    : [response.headers.get("set-cookie") || ""].filter(Boolean);
+  const cookies = [];
+  for (const entry of raw) {
+    // getSetCookie já separa; no fallback, um header pode juntar vários
+    // cookies — separa só onde começa um novo nome= após "; " ou ", ".
+    for (const part of String(entry).split(/,(?=\s*[\w.\-]+\s*=)/)) {
+      const pair = part.split(";")[0].trim();
+      const eq = pair.indexOf("=");
+      if (eq <= 0) continue;
+      const name = pair.slice(0, eq).trim();
+      let value = pair.slice(eq + 1).trim();
+      try { value = decodeURIComponent(value); } catch { /* mantém cru */ }
+      if (name && value) cookies.push({ name, value });
+    }
+  }
+  return cookies;
+}
+// Busca recursiva (2 níveis) por campo de token em qualquer objeto aninhado.
+function findTokenInPayload(payload, depth = 0) {
+  if (!payload || typeof payload !== "object" || depth > 2) return "";
+  for (const field of CINEFY_TOKEN_FIELDS) {
+    const value = payload[field];
+    if (typeof value === "string" && value.trim()) {
+      return value.trim().replace(/^Bearer\s+/i, "");
+    }
+  }
+  if (depth === 2) return "";
+  for (const value of Object.values(payload)) {
+    if (value && typeof value === "object") {
+      const found = findTokenInPayload(value, depth + 1);
+      if (found) return found;
+    }
+  }
   return "";
+}
+// Extrai a credencial da resposta de login: token do JSON (recursivo) e/ou
+// cookie de sessão (token/auth/session/access_token). Se a sessão vier só
+// via cookie com outro nome, guarda nome+valor p/ enviar nas chamadas.
+// Diagnóstico traz só nomes de campos/cookies, nunca valores.
+function extractLoginAuth(response, payload) {
+  const cookies = parseSetCookies(response);
+  const setCookieNames = cookies.map(c => safeKeyName(c.name)).filter(Boolean).slice(0, 20);
+  let token = findTokenInPayload(payload);
+  let cookieName = "";
+  let cookieValue = "";
+  for (const cookie of cookies) {
+    if (!CINEFY_COOKIE_NAMES.includes(cookie.name.toLowerCase())) continue;
+    cookieName = cookie.name;
+    cookieValue = cookie.value;
+    // Cookie token/auth/access_token também serve como Bearer se o JSON
+    // não trouxe token; cookie "session" vai só como cookie.
+    if (!token && cookie.name.toLowerCase() !== "session") token = cookie.value;
+    break;
+  }
+  return {
+    token, cookieName, cookieValue,
+    response_keys: loginResponseKeys(payload),
+    set_cookie_names: setCookieNames.length ? setCookieNames : null,
+    token_extracted: Boolean(token),
+    cookie_extracted: Boolean(cookieName && cookieValue)
+  };
 }
 function redactSecrets(text, secrets) {
   let msg = typeof text === "string" ? text : "";
@@ -340,21 +427,32 @@ async function cinefyLoginAttemptOnce(path, body, secrets, fetchImpl) {
   });
   let payload = null;
   try { payload = await response.clone().json(); } catch { /* sessão pode vir só no cookie */ }
-  const token = response.ok ? extractLoginToken(response, payload) : "";
+  const auth = response.ok
+    ? extractLoginAuth(response, payload)
+    : { token: "", cookieName: "", cookieValue: "",
+        response_keys: loginResponseKeys(payload),
+        set_cookie_names: parseSetCookies(response)
+          .map(c => safeKeyName(c.name)).filter(Boolean).slice(0, 20),
+        token_extracted: false, cookie_extracted: false };
+  const extracted = cinefyHasAuth(auth);
   cinefyLoginAttempt = {
     status: response.status,
-    error: token ? null : (safeLoginError(payload, secrets) ||
+    error: extracted ? null : (safeLoginError(payload, secrets) ||
       (response.ok ? "login ok sem token na resposta" : `HTTP ${response.status}`)),
-    validation: token ? null : safeValidationDetails(payload, secrets),
+    validation: extracted ? null : safeValidationDetails(payload, secrets),
     endpoint: `POST ${path}`,
     fields: Object.keys(body || {}),
+    response_keys: auth.response_keys,
+    set_cookie_names: auth.set_cookie_names?.length ? auth.set_cookie_names : null,
+    token_extracted: auth.token_extracted,
+    cookie_extracted: auth.cookie_extracted,
     at: new Date().toISOString()
   };
-  return { token, status: response.status };
+  return { auth, status: response.status };
 }
 async function cinefyLogin(env, fetchImpl) {
   const { email, password } = cinefyCredentials(env);
-  if (!email || !password || Date.now() < cinefyLoginCooldownUntil) return "";
+  if (!email || !password || Date.now() < cinefyLoginCooldownUntil) return null;
   const secrets = [email, password];
   try {
     // Corpo principal conforme a validação da API: session é objeto com
@@ -367,61 +465,77 @@ async function cinefyLogin(env, fetchImpl) {
     // No máximo UMA variação (2 tentativas/requisição), só em 422 e nunca
     // em 401/403 (credencial), para não multiplicar tentativas contra a
     // conta: adiciona session.id (UUID novo) dentro do objeto session.
-    if (!result.token && result.status === 422) {
+    if (!cinefyHasAuth(result.auth) && result.status === 422) {
       sessionId = crypto.randomUUID();
       result = await cinefyLoginAttemptOnce(
         CINEFY_LOGIN_PATH,
         { email, password, session: { id: sessionId, ...CINEFY_SESSION_FIELDS } },
         secrets, fetchImpl);
     }
-    if (!result.token) throw new Error(`Cinefy login returned HTTP ${result.status}`);
-    cinefySession = { token: result.token, sessionId, at: Date.now(), validatedAt: 0, me: null };
-    return result.token;
+    if (!cinefyHasAuth(result.auth)) {
+      throw new Error(`Cinefy login returned HTTP ${result.status}`);
+    }
+    cinefySession = { token: result.auth.token, cookieName: result.auth.cookieName,
+      cookieValue: result.auth.cookieValue, sessionId,
+      at: Date.now(), validatedAt: 0, me: null };
+    return cinefyAuth(result.auth);
   } catch (error) {
     if (!cinefyLoginAttempt.at ||
         Date.now() - Date.parse(cinefyLoginAttempt.at) > 60_000) {
       cinefyLoginAttempt = { status: null, error: "falha de rede no login",
         validation: null, endpoint: `POST ${CINEFY_LOGIN_PATH}`, fields: null,
+        response_keys: null, set_cookie_names: null,
+        token_extracted: null, cookie_extracted: null,
         at: new Date().toISOString() };
     }
     cinefyLoginCooldownUntil = Date.now() + CINEFY_LOGIN_COOLDOWN_MS;
     console.warn("Cinefy automatic login failed:", error.message);
-    return "";
+    return null;
   }
 }
 // Garante sessão válida: cache do isolate -> token manual -> login automático (1x/requisição).
 // Retorna { token, me, valid } ; valid=null quando não deu para confirmar (rede/5xx).
 async function ensureCinefySession(env, fetchImpl) {
-  if (!cinefyConfigured(env)) return { token: "", me: null, valid: null };
+  const empty = { token: "", cookieName: "", cookieValue: "", me: null };
+  if (!cinefyConfigured(env)) return { ...empty, valid: null };
   const now = Date.now();
-  if (cinefySession.token && now - cinefySession.validatedAt < CINEFY_SESSION_VALID_MS) {
-    return { token: cinefySession.token, me: cinefySession.me, valid: true };
+  const cachedAuth = cinefyAuth(cinefySession);
+  if (cinefyHasAuth(cachedAuth) && now - cinefySession.validatedAt < CINEFY_SESSION_VALID_MS) {
+    return { ...cachedAuth, me: cinefySession.me, valid: true };
   }
-  let candidate = cinefySession.token || cinefyManualToken(env);
+  const sameAuth = (a, b) => a.token === b.token &&
+    a.cookieName === b.cookieName && a.cookieValue === b.cookieValue;
+  let candidate = cinefyHasAuth(cachedAuth)
+    ? cachedAuth
+    : cinefyAuth(cinefyManualToken(env));
   let loginTried = false;
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    if (!candidate) {
+    if (!cinefyHasAuth(candidate)) {
       if (loginTried) break;
       loginTried = true;
       candidate = await cinefyLogin(env, fetchImpl);
-      if (!candidate) return { token: "", me: null, valid: false };
+      if (!cinefyHasAuth(candidate)) return { ...empty, valid: false };
     }
     try {
       const me = await fetchCinefyJson(CINEFY_VALIDATE_PATH, candidate, fetchImpl);
-      cinefySession = { token: candidate,
-        sessionId: cinefySession.token === candidate ? cinefySession.sessionId : "",
+      cinefySession = { ...candidate,
+        sessionId: sameAuth(cinefyAuth(cinefySession), candidate)
+          ? cinefySession.sessionId : "",
         at: cinefySession.at || now, validatedAt: Date.now(), me };
-      return { token: candidate, me, valid: true };
+      return { ...candidate, me, valid: true };
     } catch (error) {
       if (error.status !== 401 && error.status !== 403) {
-        return { token: candidate, me: null, valid: null };
+        return { ...candidate, me: null, valid: null };
       }
-      if (cinefySession.token === candidate) cinefySession = { token: "", sessionId: "", at: 0, validatedAt: 0, me: null };
-      candidate = "";
-      if (loginTried) return { token: "", me: null, valid: false };
+      if (sameAuth(cinefyAuth(cinefySession), candidate)) {
+        cinefySession = { token: "", cookieName: "", cookieValue: "",
+          sessionId: "", at: 0, validatedAt: 0, me: null };
+      }
+      candidate = cinefyAuth(null);
+      if (loginTried) return { ...empty, valid: false };
     }
   }
-  return { token: "", me: null, valid: false };
+  return { ...empty, valid: false };
 }
 
 function cinefyCacheGet(key) {
@@ -569,8 +683,15 @@ async function getSubscribedCreators(session, token, fetchImpl) {
 
 async function getCinefyCatalog(env, fetchImpl, search = "") {
   const session = await ensureCinefySession(env, fetchImpl);
-  if (!session.token) return { metas: [] };
-  const token = session.token;
+  if (!cinefyHasAuth(session)) {
+    cinefyCatalogDebug = {
+      subscriptions_count: null, subscription_keys: null, feed_creators_count: null,
+      videos_by_author_counts: {}, fallback_videos_count: null, metas_count: 0,
+      last_error_status: null, reason: "no_session", at: new Date().toISOString()
+    };
+    return { metas: [] };
+  }
+  const token = cinefyAuth(session);
   const cacheKey = `vods:${search.toLowerCase()}`;
   const cached = cinefyCacheGet(cacheKey);
   if (cached) return cached;
@@ -578,7 +699,7 @@ async function getCinefyCatalog(env, fetchImpl, search = "") {
   cinefyCatalogDebug = {
     subscriptions_count: null, subscription_keys: null, feed_creators_count: null,
     videos_by_author_counts: {}, fallback_videos_count: null, metas_count: null,
-    last_error_status: null, at: new Date().toISOString()
+    last_error_status: null, reason: null, at: new Date().toISOString()
   };
   const creators = await getSubscribedCreators(session, token, fetchImpl);
   const videos = [];
@@ -672,11 +793,11 @@ async function getCinefyCatalog(env, fetchImpl, search = "") {
 
 async function getCinefyMeta(kind, id, env, fetchImpl) {
   const session = await ensureCinefySession(env, fetchImpl);
-  if (!session.token) return null;
+  if (!cinefyHasAuth(session)) return null;
   if (kind === "video") {
     for (const path of [`/v1/video/${encodeURIComponent(id)}`, `/v2/videos/${encodeURIComponent(id)}`]) {
       try {
-        const payload = await fetchCinefyJson(path, session.token, fetchImpl);
+        const payload = await fetchCinefyJson(path, cinefyAuth(session), fetchImpl);
         const video = normalizeVideo(payload?.data || payload);
         if (video && !video.live) return videoMeta(video);
       } catch (error) {
@@ -737,8 +858,8 @@ async function resolveCinefyPlayback(videoId, token, fetchImpl) {
 
 async function getCinefyStreams(kind, id, env, fetchImpl) {
   const session = await ensureCinefySession(env, fetchImpl);
-  if (!session.token) return { streams: [] };
-  const token = session.token;
+  if (!cinefyHasAuth(session)) return { streams: [] };
+  const token = cinefyAuth(session);
 
   const videoId = id;
   if (kind === "creator") return { streams: [] };
