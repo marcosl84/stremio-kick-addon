@@ -749,6 +749,8 @@ function normalizeVideo(input, fallbackCreator = null) {
     background: imageUrl(video.banner || video.background || media.backdrop) || creator?.background || "",
     description: text(video.description || media.overview, creator ? `Canal ${creator.name}` : "Vídeo Cinefy"),
     creatorName: creator?.name || "",
+    creatorSlug: creator ? (seriesSlug(creator.slug || creator.username || creator.name) || "canal") : "",
+    creatorType: creator?.name ? `Cinefy - ${creator.name}` : "Cinefy",
     creatorId: creator?.id || text(video.authorId || video.creatorId),
     publishedAt: validDate ? validDate.toISOString() : "",
     releaseInfo: validDate ? String(validDate.getUTCFullYear()) : text(video.releaseInfo || media.releaseYear),
@@ -796,36 +798,54 @@ function extractSeriesName(title) {
 function cleanSeriesName(name) {
   return String(name || "").replace(/\s+/g, " ").replace(/[!¡]+$/g, "").trim() || "Outros";
 }
-// Agrupa franquia: "Naruto Shippuden" entra em "Naruto" quando um nome
-// normalizado é prefixo do outro. Retorna Map slug -> {slug,name,count}.
+// Agrupa franquia POR CANAL: "Naruto Shippuden" entra em "Naruto" quando
+// um nome normalizado é prefixo do outro, sem misturar criadores.
+// Retorna [{slug,name,count,channelSlug,channelName}].
 function groupSeries(videos) {
-  const bySlug = new Map();
+  const byKey = new Map();
   for (const v of videos) {
     const name = extractSeriesName(v.name);
     const slug = seriesSlug(name) || "outros";
-    if (!bySlug.has(slug)) bySlug.set(slug, { slug, name, count: 0 });
-    bySlug.get(slug).count += 1;
+    const channelSlug = v.creatorSlug || seriesSlug(v.creatorName || "") || "canal";
+    const key = `${channelSlug}:${slug}`;
+    if (!byKey.has(key)) {
+      byKey.set(key, { slug, name, count: 0, channelSlug,
+        channelName: v.creatorName || "" });
+    }
+    byKey.get(key).count += 1;
     v.seriesName = name; v.seriesSlug = slug;
   }
-  // Funde slug mais longo no mais curto quando é prefixo com hífen.
-  const slugs = [...bySlug.keys()].sort((a, b) => a.length - b.length);
-  for (const slug of slugs) {
-    const parent = slugs.find(other => other !== slug && slug.startsWith(other + "-"));
-    if (parent && bySlug.has(slug)) {
-      bySlug.get(parent).count += bySlug.get(slug).count;
-      for (const v of videos) if (v.seriesSlug === slug) {
-        v.seriesSlug = parent; v.seriesName = bySlug.get(parent).name;
+  // Funde slug mais longo no mais curto quando é prefixo com hífen,
+  // somente dentro do mesmo canal.
+  const keys = [...byKey.keys()].sort((a, b) =>
+    a.split(":")[1].length - b.split(":")[1].length);
+  for (const key of keys) {
+    const [channelSlug, slug] = key.split(":");
+    const parentKey = keys.find(other => {
+      const [otherChannel, otherSlug] = other.split(":");
+      return otherChannel === channelSlug && otherSlug !== slug &&
+        slug.startsWith(otherSlug + "-");
+    });
+    if (parentKey && byKey.has(key) && byKey.has(parentKey)) {
+      const parent = byKey.get(parentKey);
+      parent.count += byKey.get(key).count;
+      for (const v of videos) {
+        if ((v.creatorSlug || "canal") === channelSlug && v.seriesSlug === slug) {
+          v.seriesSlug = parent.slug; v.seriesName = parent.name;
+        }
       }
-      bySlug.delete(slug);
+      byKey.delete(key);
     }
   }
-  return [...bySlug.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  return [...byKey.values()].sort((a, b) =>
+    a.channelName.localeCompare(b.channelName) || b.count - a.count ||
+    a.name.localeCompare(b.name));
 }
 
 function videoMeta(video) {
   return {
     id: `cinefy_video_${video.id}`,
-    type: "Cinefy",
+    type: video.creatorType || (video.creatorName ? `Cinefy - ${video.creatorName}` : "Cinefy"),
     name: video.name,
     poster: video.poster || undefined,
     posterShape: "landscape",
@@ -882,7 +902,7 @@ async function getSubscribedCreators(session, token, fetchImpl) {
   return creators;
 }
 
-async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlugFilter = "", channelSlugFilter = "") {
+async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlugFilter = "", channelSlugFilter = "", catalogKind = "") {
   const skipCount = Math.max(0, Math.floor(Number(skip) || 0));
   const session = await ensureCinefySession(env, fetchImpl);
   if (!cinefyHasAuth(session)) {
@@ -903,7 +923,7 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
   // fatia na saída, sem remontar o catálogo a cada página.
   const cacheKey = "vods:all";
   const cached = cinefyCacheGet(cacheKey);
-  if (cached) return sliceCatalog(cached, search, skipCount, seriesSlugFilter, channelSlugFilter);
+  if (cached) return sliceCatalog(cached, search, skipCount, seriesSlugFilter, channelSlugFilter, catalogKind);
 
   cinefyCatalogDebug = {
     subscriptions_count: null, subscription_keys: null, creator_keys: null,
@@ -923,6 +943,12 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
     if (!video) { cinefyCatalogDebug.dropped_normalize_count += 1; return false; }
     if (video.live) { cinefyCatalogDebug.dropped_live_count += 1; return false; }
     if (seen.has(video.id)) { cinefyCatalogDebug.dropped_duplicate_count += 1; return false; }
+    if (creator) {
+      video.creatorName = creator.name;
+      video.creatorSlug = seriesSlug(creator.slug || creator.username || creator.name) || "canal";
+      video.creatorType = `Cinefy - ${creator.name}`;
+      if (!video.creatorId) video.creatorId = creator.id;
+    }
     seen.add(video.id);
     videos.push(video);
     return true;
@@ -1082,30 +1108,47 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
 
   videos.sort((a, b) => String(b.publishedAt).localeCompare(String(a.publishedAt)));
   const series = groupSeries(videos);
-  cinefyCatalogDebug.series = series.map(x => `${x.slug}:${x.count}`);
+  cinefyCatalogDebug.series = series.map(x => `${x.channelSlug}/${x.slug}:${x.count}`);
+  // Toda série detectada ganha catálogo próprio, sem mínimo de vídeos:
+  // fillers e especiais (ex.: "Fillers 101 a 106", "Rock Lee vs Gaara")
+  // ficam visíveis como sublistas, sem agrupar em "Outros".
+  for (const v of videos) {
+    v.catalogSeriesSlug = v.seriesSlug;
+    v.catalogSeriesName = v.seriesName;
+  }
   const entries = videos.map(v => ({ meta: videoMeta(v), seriesSlug: v.seriesSlug,
+    catalogSeriesSlug: v.catalogSeriesSlug,
     creatorName: v.creatorName || "",
-    creatorSlug: seriesSlug(v.creatorName || "") || "canal",
+    creatorSlug: v.creatorSlug || seriesSlug(v.creatorName || "") || "canal",
     searchText: `${v.name} ${v.creatorName} ${v.seriesName}`.toLowerCase() }));
   const channels = [];
   for (const e of entries) {
-    if (e.creatorName && !channels.some(c => c.slug === e.creatorSlug)) {
-      channels.push({ slug: e.creatorSlug, name: e.creatorName,
-        count: entries.filter(x => x.creatorSlug === e.creatorSlug).length });
-    }
+    if (!e.creatorName || channels.some(c => c.slug === e.creatorSlug)) continue;
+    const channelSeries = series
+      .filter(x => x.channelSlug === e.creatorSlug)
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+    const otherCount = 0;
+    channels.push({ slug: e.creatorSlug, name: e.creatorName,
+      type: `Cinefy - ${e.creatorName}`,
+      count: entries.filter(x => x.creatorSlug === e.creatorSlug).length,
+      series: channelSeries, otherCount, hasOther: otherCount > 0 });
   }
   const full = cinefyCacheSet(cacheKey, { entries, series, channels });
   cinefyCatalogDebug.metas_count = entries.length;
   cinefyCatalogDebug.at = new Date().toISOString();
-  return sliceCatalog(full, search, skipCount, seriesSlugFilter, channelSlugFilter);
+  return sliceCatalog(full, search, skipCount, seriesSlugFilter, channelSlugFilter, catalogKind);
 }
 
 
-function sliceCatalog(catalog, search, skipCount, seriesSlugFilter, channelSlugFilter = "") {
+function sliceCatalog(catalog, search, skipCount, seriesSlugFilter, channelSlugFilter = "", catalogKind = "") {
   const query = String(search || "").trim().toLowerCase();
   let entries = catalog.entries || [];
   if (channelSlugFilter) entries = entries.filter(e => e.creatorSlug === channelSlugFilter);
-  if (seriesSlugFilter) entries = entries.filter(e => e.seriesSlug === seriesSlugFilter);
+  if (catalogKind === "outros" || seriesSlugFilter === "outros") {
+    entries = entries.filter(e => e.catalogSeriesSlug === "outros");
+  } else if (seriesSlugFilter) {
+    entries = entries.filter(e => e.catalogSeriesSlug === seriesSlugFilter);
+  }
   if (query) entries = entries.filter(e => e.searchText.includes(query));
   return { metas: entries.slice(skipCount).map(e => e.meta) };
 }
@@ -1127,22 +1170,31 @@ async function cinefySeriesForManifest(env, fetchImpl) {
   return { series: fresh?.series || [], channels: fresh?.channels || [] };
 }
 
-async function getCinefyMeta(kind, id, env, fetchImpl) {
+async function getCinefyMeta(kind, id, env, fetchImpl, requestedType = "") {
   const session = await ensureCinefySession(env, fetchImpl);
   if (!cinefyHasAuth(session)) return null;
+  const dynamicType = /^Cinefy - .+/.test(requestedType) ? requestedType : "";
   if (kind === "video") {
+    const cached = cinefyCacheGet("vods:all");
+    const hit = cached?.entries?.find(e => e.meta.id === `cinefy_video_${id}`);
+    if (hit) return hit.meta;
     for (const path of [`/v1/video/${encodeURIComponent(id)}`, `/v2/videos/${encodeURIComponent(id)}`]) {
       try {
         const payload = await fetchCinefyJson(path, cinefyAuth(session), fetchImpl);
         const video = normalizeVideo(payload?.data || payload);
-        if (video && !video.live) return videoMeta(video);
+        if (video && !video.live) {
+          if (dynamicType) video.creatorType = dynamicType;
+          return videoMeta(video);
+        }
       } catch (error) {
         console.warn("Cinefy video detail failed:", error.message);
       }
     }
-    return { id: `cinefy_video_${id}`, type: "Cinefy", name: "Cinefy", genres: ["Cinefy"] };
+    return { id: `cinefy_video_${id}`, type: dynamicType || "Cinefy",
+      name: "Cinefy", genres: ["Cinefy"] };
   }
-  return { id: `cinefy_${id}`, type: "Cinefy", name: "Cinefy", genres: ["Cinefy"] };
+  return { id: `cinefy_${id}`, type: dynamicType || "Cinefy",
+    name: "Cinefy", genres: ["Cinefy"] };
 }
 
 const CINEFY_PLAYBACK_FIELDS = new Set([
@@ -1361,8 +1413,7 @@ async function fetchManifestWithCinefy(url, env, fetchImpl) {
   const response = await fetchStaticAsset(url, env, fetchImpl);
   try {
     const manifest = await response.clone().json();
-    manifest.types = Array.from(new Set([...(manifest.types || []).filter(t => t !== "movie"), "live", "Cinefy"]));
-    manifest.version = "1.7.0";
+    manifest.version = "1.8.0";
     manifest.idPrefixes = Array.from(
       new Set([...(manifest.idPrefixes || []), "cinefy_", "cinefy_video_"])
     );
@@ -1371,27 +1422,32 @@ async function fetchManifestWithCinefy(url, env, fetchImpl) {
       { name: "search", isRequired: false },
       { name: "skip", isRequired: false }
     ];
-    // Dentro do tipo Cinefy: primeiro o canal assinado (todos os VODs
-    // dele), depois as séries com nomes limpos.
-    const channelCatalogs = channels.map(item => ({
-      type: "Cinefy",
-      id: `cinefy_canal_${item.slug}`,
-      name: item.name,
-      extra
-    }));
-    const seriesCatalogs = series.slice(0, 12).map(item => ({
-      type: "Cinefy",
-      id: `cinefy_serie_${item.slug}`,
-      name: item.name,
-      extra
-    }));
+    // Tipo por canal assinado: "Cinefy - <canal>" na lista de Tipo.
+    // Dentro de cada type: "Todos" primeiro e todas as séries
+    // detectadas (sem mínimo; fillers/especiais incluídos).
+    // Sem canal em cache, genérico.
+    const cinefyCatalogs = [];
+    for (const channel of channels) {
+      cinefyCatalogs.push({ type: channel.type,
+        id: `cinefy_${channel.slug}_todos`, name: "Todos", extra });
+      for (const item of (channel.series || [])) { // todas, sem teto
+        cinefyCatalogs.push({ type: channel.type,
+          id: `cinefy_${channel.slug}_serie_${item.slug}`,
+          name: item.name, extra });
+      }
+      // Sem catálogo "Outros" de agrupamento: cada série detectada,
+      // inclusive de 1 vídeo, já entrou acima como catálogo próprio.
+    }
+    const baseTypes = (manifest.types || []).filter(t =>
+      t !== "movie" && t !== "Cinefy" && !String(t).startsWith("Cinefy - "));
+    manifest.types = Array.from(new Set([
+      ...baseTypes, "live",
+      ...(channels.length ? channels.map(c => c.type) : ["Cinefy"])
+    ]));
     manifest.catalogs = [
       ...(manifest.catalogs || []).filter(catalog =>
-        catalog.id !== CINEFY_CATALOG.id && catalog.id !== "cinefy_live" &&
-        !String(catalog.id).startsWith("cinefy_serie_") &&
-        !String(catalog.id).startsWith("cinefy_canal_")),
-      ...(channelCatalogs.length ? channelCatalogs : [CINEFY_CATALOG]),
-      ...seriesCatalogs
+        !String(catalog.id).startsWith("cinefy_")),
+      ...(cinefyCatalogs.length ? cinefyCatalogs : [CINEFY_CATALOG])
     ];
     return jsonResponse(manifest, 200, { "Cache-Control": "no-store, max-age=0" });
   } catch {
@@ -1423,6 +1479,54 @@ async function fetchStaticAsset(requestUrl, env, fetchImpl) {
     statusText: forwarded.statusText,
     headers
   });
+}
+
+function decodePathSegment(value) {
+  try { return decodeURIComponent(String(value || "")); }
+  catch { return String(value || ""); }
+}
+function isCinefyType(type) {
+  return type === "Cinefy" || type === "movie" || type === "live" ||
+    /^Cinefy - .+/.test(type);
+}
+// Rotas novas: /catalog/Cinefy%20-%20Coringa/cinefy_coringa_todos.json,
+// .../cinefy_coringa_serie_naruto.json (toda série, sem mínimo).
+// Antigas (type Cinefy/movie/live, cinefy_vods/live/canal_/serie_)
+// continuam p/ instalações em cache.
+function parseCinefyCatalogRoute(pathname) {
+  const match = pathname.match(/^\/catalog\/([^/]+)\/([^/]+?)(?:\/([^/]+))?\.json$/i);
+  if (!match) return null;
+  const type = decodePathSegment(match[1]);
+  const id = decodePathSegment(match[2]);
+  if (!isCinefyType(type) || !id.startsWith("cinefy_")) return null;
+  let m;
+  if (id === "cinefy_vods" || id === "cinefy_live") {
+    return { extras: match[3] || "", seriesSlug: "", channelSlug: "", kind: "" };
+  }
+  if ((m = id.match(/^cinefy_(.+)_todos$/))) {
+    return { extras: match[3] || "", seriesSlug: "", channelSlug: m[1], kind: "todos" };
+  }
+  if ((m = id.match(/^cinefy_(.+)_serie_(.+)$/))) {
+    return { extras: match[3] || "", seriesSlug: m[2], channelSlug: m[1], kind: "serie" };
+  }
+  if ((m = id.match(/^cinefy_(.+)_outros$/))) {
+    return { extras: match[3] || "", seriesSlug: "outros", channelSlug: m[1], kind: "outros" };
+  }
+  if ((m = id.match(/^cinefy_serie_(.+)$/))) {
+    return { extras: match[3] || "", seriesSlug: m[1], channelSlug: "", kind: "serie" };
+  }
+  if ((m = id.match(/^cinefy_canal_(.+)$/))) {
+    return { extras: match[3] || "", seriesSlug: "", channelSlug: m[1], kind: "todos" };
+  }
+  return null;
+}
+function parseCinefyItemRoute(pathname, resource) {
+  const match = pathname.match(
+    new RegExp(`^/${resource}/([^/]+)/cinefy_(video_)?([A-Za-z0-9_-]+)\\.json$`, "i"));
+  if (!match) return null;
+  const type = decodePathSegment(match[1]);
+  if (!isCinefyType(type)) return null;
+  return { type, kind: match[2] ? "video" : "creator", id: match[3] };
 }
 
 export async function handleRequest(request, env = {}, fetchImpl = fetch) {
@@ -1479,22 +1583,18 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
     }
   }
 
-  // Catálogo Cinefy: /catalog/Cinefy/cinefy_canal_<slug>.json e
-  // /catalog/Cinefy/cinefy_serie_<slug>.json; rotas antigas movie/live
-  // e cinefy_vods/live respondem p/ instalações em cache.
-  const cinefyCatalogMatch = url.pathname.match(
-    /^\/catalog\/(?:Cinefy|movie|live)\/cinefy_(?:vods|live|serie_([a-z0-9-]+)|canal_([a-z0-9-]+))(?:\/([^/]+))?\.json$/i
-  );
-  if (cinefyCatalogMatch) {
+  const cinefyCatalogRoute = parseCinefyCatalogRoute(url.pathname);
+  if (cinefyCatalogRoute) {
     // Extras do Stremio vêm no caminho: /skip=100.json,
     // /search=texto&skip=100.json (query string também aceita).
-    const extras = new URLSearchParams(cinefyCatalogMatch[3] || "");
+    const extras = new URLSearchParams(cinefyCatalogRoute.extras || "");
     const search = extras.get("search") || url.searchParams.get("search") || "";
     const skip = Number(extras.get("skip") ?? url.searchParams.get("skip")) || 0;
     try {
       const body = await getCinefyCatalog(env, fetchImpl, search, skip,
-        (cinefyCatalogMatch[1] || "").toLowerCase(),
-        (cinefyCatalogMatch[2] || "").toLowerCase());
+        cinefyCatalogRoute.seriesSlug.toLowerCase(),
+        cinefyCatalogRoute.channelSlug.toLowerCase(),
+        cinefyCatalogRoute.kind);
       return jsonResponse(body, 200, { "Cache-Control": "no-store, max-age=0" });
     } catch (error) {
       console.error("Cinefy catalog failed:", error.message);
@@ -1502,13 +1602,11 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
     }
   }
 
-  const cinefyMetaMatch = url.pathname.match(
-    /^\/meta\/(live|movie|Cinefy)\/cinefy_(video_)?([A-Za-z0-9_-]+)\.json$/i
-  );
-  if (cinefyMetaMatch) {
-    const kind = cinefyMetaMatch[2] ? "video" : "creator";
+  const cinefyMetaRoute = parseCinefyItemRoute(url.pathname, "meta");
+  if (cinefyMetaRoute) {
     try {
-      const meta = await getCinefyMeta(kind, cinefyMetaMatch[3], env, fetchImpl);
+      const meta = await getCinefyMeta(cinefyMetaRoute.kind, cinefyMetaRoute.id,
+        env, fetchImpl, cinefyMetaRoute.type);
       if (!meta) {
         return jsonResponse({ error: "Cinefy not configured" }, 404, {
           "Cache-Control": "no-store, max-age=0"
@@ -1523,13 +1621,11 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
     }
   }
 
-  const cinefyStreamMatch = url.pathname.match(
-    /^\/stream\/(live|movie|Cinefy)\/cinefy_(video_)?([A-Za-z0-9_-]+)\.json$/i
-  );
-  if (cinefyStreamMatch) {
-    const kind = cinefyStreamMatch[2] ? "video" : "creator";
+  const cinefyStreamRoute = parseCinefyItemRoute(url.pathname, "stream");
+  if (cinefyStreamRoute) {
     try {
-      const body = await getCinefyStreams(kind, cinefyStreamMatch[3], env, fetchImpl, url);
+      const body = await getCinefyStreams(cinefyStreamRoute.kind,
+        cinefyStreamRoute.id, env, fetchImpl, url);
       return jsonResponse(body, 200, { "Cache-Control": "no-store, max-age=0" });
     } catch (error) {
       console.error("Cinefy stream lookup failed:", error.message);
