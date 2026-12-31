@@ -1212,6 +1212,11 @@ async function cinefySeriesForManifest(env, fetchImpl) {
 // player volta p/ a seleção de qualidade do mesmo episódio ao terminar.
 // bingeGroup identifica série+qualidade: o próximo episódio herda a
 // mesma qualidade escolhida, sem ambiguidade entre variantes.
+// Detalhe de episódio de série responde type "series" (catálogos seguem
+// no Tipo por canal "Cinefy - <canal>"): o cliente ignora videos[]/fila
+// em tipo customizado, então só o type nativo faz aparecer o botão de
+// próximo episódio e emendar. Manifesto declara "series" em types p/
+// o cliente chamar meta/stream dos episódios nesse type.
 function cinefyBingeGroup(entry, height = 0) {
   const base = entry
     ? `cinefy-${entry.creatorSlug}-${entry.catalogSeriesSlug || entry.seriesSlug || "serie"}`
@@ -1222,15 +1227,18 @@ function cinefyEntryFor(videoId) {
   const cached = cinefyCacheGet("vods:all");
   return cached?.entries?.find(e => e.meta.id === `cinefy_video_${videoId}`) || null;
 }
-function enrichMetaWithQueue(entry, entries) {
+function enrichMetaWithQueue(entry, entries, forceSeries = false) {
   const queue = entries
     .filter(e => e.creatorSlug === entry.creatorSlug &&
       (e.catalogSeriesSlug || e.seriesSlug) ===
         (entry.catalogSeriesSlug || entry.seriesSlug))
     .sort(compareEpisodeOrder);
-  if (queue.length < 2) return entry.meta;
+  if (queue.length < 2) {
+    return forceSeries ? { ...entry.meta, type: "series" } : entry.meta;
+  }
   return {
     ...entry.meta,
+    type: "series",
     // Nome da série no detalhe; episódio aberto via defaultVideoId.
     name: entry.seriesName || entry.meta.name,
     behaviorHints: { defaultVideoId: entry.meta.id },
@@ -1253,6 +1261,7 @@ async function getCinefyMeta(kind, id, env, fetchImpl, requestedType = "") {
   const session = await ensureCinefySession(env, fetchImpl);
   if (!cinefyHasAuth(session)) return null;
   const dynamicType = /^Cinefy - .+/.test(requestedType) ? requestedType : "";
+  const forceSeries = requestedType === "series";
   if (kind === "video") {
     let cached = cinefyCacheGet("vods:all");
     if (!cached?.entries?.length) {
@@ -1262,20 +1271,22 @@ async function getCinefyMeta(kind, id, env, fetchImpl, requestedType = "") {
       cached = cinefyCacheGet("vods:all");
     }
     const hit = cached?.entries?.find(e => e.meta.id === `cinefy_video_${id}`);
-    if (hit) return enrichMetaWithQueue(hit, cached.entries);
+    if (hit) return enrichMetaWithQueue(hit, cached.entries, forceSeries);
     for (const path of [`/v1/video/${encodeURIComponent(id)}`, `/v2/videos/${encodeURIComponent(id)}`]) {
       try {
         const payload = await fetchCinefyJson(path, cinefyAuth(session), fetchImpl);
         const video = normalizeVideo(payload?.data || payload);
         if (video && !video.live) {
           if (dynamicType) video.creatorType = dynamicType;
-          return videoMeta(video);
+          const meta = videoMeta(video);
+          return forceSeries ? { ...meta, type: "series" } : meta;
         }
       } catch (error) {
         console.warn("Cinefy video detail failed:", error.message);
       }
     }
-    return { id: `cinefy_video_${id}`, type: dynamicType || "Cinefy",
+    return { id: `cinefy_video_${id}`,
+      type: forceSeries ? "series" : (dynamicType || "Cinefy"),
       name: "Cinefy", genres: ["Cinefy"] };
   }
   return { id: `cinefy_${id}`, type: dynamicType || "Cinefy",
@@ -1499,7 +1510,7 @@ async function fetchManifestWithCinefy(url, env, fetchImpl) {
   const response = await fetchStaticAsset(url, env, fetchImpl);
   try {
     const manifest = await response.clone().json();
-    manifest.version = "1.8.0";
+    manifest.version = "1.9.0";
     manifest.idPrefixes = Array.from(
       new Set([...(manifest.idPrefixes || []), "cinefy_", "cinefy_video_"])
     );
@@ -1525,9 +1536,14 @@ async function fetchManifestWithCinefy(url, env, fetchImpl) {
       // inclusive de 1 vídeo, já entrou acima como catálogo próprio.
     }
     const baseTypes = (manifest.types || []).filter(t =>
-      t !== "movie" && t !== "Cinefy" && !String(t).startsWith("Cinefy - "));
+      t !== "movie" && t !== "Cinefy" && t !== "series" &&
+      !String(t).startsWith("Cinefy - "));
+    // "series" sempre declarado (idPrefixes limita aos cinefy_video_*):
+    // detalhe de episódio responde nesse type e o cliente só chama
+    // meta/stream dele se o manifesto declarar. Catálogos seguem no
+    // Tipo por canal, sem catálogo "series".
     manifest.types = Array.from(new Set([
-      ...baseTypes, "live",
+      ...baseTypes, "live", "series",
       ...(channels.length ? channels.map(c => c.type) : ["Cinefy"])
     ]));
     manifest.catalogs = [
@@ -1611,7 +1627,9 @@ function parseCinefyItemRoute(pathname, resource) {
     new RegExp(`^/${resource}/([^/]+)/cinefy_(video_)?([A-Za-z0-9_-]+)\\.json$`, "i"));
   if (!match) return null;
   const type = decodePathSegment(match[1]);
-  if (!isCinefyType(type)) return null;
+  // "series": detalhe/stream de episódio (meta type series). Catálogo
+  // continua só nos types por canal (parseCinefyCatalogRoute).
+  if (!isCinefyType(type) && type !== "series") return null;
   return { type, kind: match[2] ? "video" : "creator", id: match[3] };
 }
 
