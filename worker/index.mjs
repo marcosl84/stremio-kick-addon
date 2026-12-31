@@ -1838,6 +1838,64 @@ function seriesArtFor(slug, origin = "") {
   return art.path ? { ...art, url: `${origin}${art.path}` } : art;
 }
 
+// Corte automático da capa p/ série SEM arte editada mapeada (pedido
+// do Luciano: automático, sem edição manual): rota interna busca a
+// thumbnail do 1º episódio no CDN do Cinefy e devolve cortada via
+// cf.image (trim na faixa inferior, onde fica a info de episódio).
+// cf.image está disponível inclusive em *.workers.dev (doc oficial
+// Cloudflare Images, transform via fetch); cada transformação é
+// cobrada da conta dona do Worker e o resultado fica em cache na
+// borda + cache-control longo aqui, então o custo é ~1x por card.
+// Se a transformação falhar (ex.: preview do dashboard ignora
+// cf.image, formato não suportado), redireciona p/ a thumbnail
+// original: card continua com capa, só sem o corte. Só cards/meta
+// da série usam; episódios mantêm a thumbnail original.
+const CROPPED_ART_PREFIX = "/artes/corte/";
+function croppedSeriesArtUrl(poster, origin = "") {
+  try {
+    const u = new URL(poster);
+    if (u.hostname !== "cdn.cinefy.gg") return "";
+    const m = u.pathname.match(/^\/videos\/([^/]+)\/thumbnail\/([^/]+)$/);
+    if (!m) return "";
+    return `${origin}${CROPPED_ART_PREFIX}${m[1]}.webp?src=${m[2]}`;
+  } catch { return ""; }
+}
+async function croppedArtResponse(request, url, fetchImpl) {
+  const m = url.pathname.match(/^\/artes\/corte\/([^/]+)\.webp$/);
+  if (!m) return null;
+  let videoId = "";
+  try { videoId = decodeURIComponent(m[1]); } catch { /* inválido abaixo */ }
+  const src = url.searchParams.get("src") || "";
+  // Validação estrita: só thumbnail do CDN do Cinefy, sem proxy aberto.
+  if (!/^[\w-]{1,64}$/.test(videoId) ||
+      !/^[\w.-]+\.(png|jpe?g|webp)$/i.test(src)) {
+    return new Response("arte inválida", { status: 400 });
+  }
+  const source = `https://cdn.cinefy.gg/videos/${encodeURIComponent(videoId)}/thumbnail/${encodeURIComponent(src)}`;
+  try {
+    // Thumbnail típica 1280x720: trim de 180px embaixo (~25%) esconde
+    // a faixa com "Episódios X a Y" sem comer a arte principal.
+    const res = await fetchImpl(source, {
+      headers: { accept: "image/webp,image/*" },
+      cf: { image: { trim: { bottom: 180 }, width: 800, format: "webp", quality: 82 } }
+    });
+    if (res.ok && (res.headers.get("content-type") || "").startsWith("image/")) {
+      return new Response(request.method === "HEAD" ? null : res.body, {
+        headers: {
+          "content-type": "image/webp",
+          "cache-control": "public, max-age=31536000, immutable",
+          "access-control-allow-origin": "*",
+          "x-capa-corte": "cf-image-trim"
+        }
+      });
+    }
+  } catch { /* cai p/ fallback abaixo */ }
+  return new Response(null, {
+    status: 307,
+    headers: { location: source, "cache-control": "public, max-age=3600" }
+  });
+}
+
 function bannerUrl(value) { return channelArtUrl(value, "banners"); }
 
 function normalizeCreator(input) {
@@ -2465,6 +2523,7 @@ function seriesQueueFor(entry, entries) {
 function seriesPreviewMeta(entry, queue, origin = "") {
   const first = queue[0];
   const art = seriesArtFor(entry.catalogSeriesSlug || entry.seriesSlug, origin); const seriesArt = art?.url || "";
+  const croppedArt = seriesArt ? "" : croppedSeriesArtUrl(first.meta.poster, origin);
   const seasons = new Set(queue.map(e => e.season || 1)).size;
   const years = queue.map(e => String(e.publishedAt || "").slice(0, 4))
     .filter(y => /^\d{4}$/.test(y)).sort();
@@ -2472,15 +2531,16 @@ function seriesPreviewMeta(entry, queue, origin = "") {
     id: cinefySeriesId(entry),
     type: "series",
     name: entry.seriesName || first.meta.name,
-    // Capa do card/meta da série: arte temática da série quando
-    // mapeada (identifica a série), senão arte do CANAL (banner,
-    // senão avatar), sem info de episódio — thumbnail do 1º
-    // episódio diz "Episódios 1 a 9" e confunde. Sem nenhuma arte,
-    // fallback p/ thumbnail atual. Episódios mantêm thumbnail.
-    poster: seriesArt || entry.creatorBackground || entry.creatorPoster || first.meta.poster,
+    // Capa do card/meta da série, nesta ordem: arte editada
+    // mapeada; corte automático da thumbnail do 1º episódio (sem
+    // a faixa de info de episódio, automático p/ série nova);
+    // arte do CANAL (banner, senão avatar); thumbnail atual.
+    // Episódios mantêm a thumbnail original.
+    poster: seriesArt || croppedArt || entry.creatorBackground || entry.creatorPoster || first.meta.poster,
     posterShape: seriesArt ? (art.shape || "poster")
+      : croppedArt ? "landscape"
       : (entry.creatorBackground || !entry.creatorPoster ? "landscape" : "square"),
-    background: seriesArt || entry.creatorBackground || entry.creatorPoster ||
+    background: seriesArt || croppedArt || entry.creatorBackground || entry.creatorPoster ||
       first.meta.background || first.meta.poster,
     description: [entry.creatorName,
       `${queue.length} vídeos`,
@@ -2989,6 +3049,9 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
   }
   if (url.pathname === ATTACK_ON_TITAN_CORINGA_ART_PATH) {
     return attackOnTitanCoringaArtResponse(request);
+  }
+  if (url.pathname.startsWith(CROPPED_ART_PREFIX)) {
+    return croppedArtResponse(request, url, fetchImpl);
   }
 
   if (url.pathname === "/health") {
