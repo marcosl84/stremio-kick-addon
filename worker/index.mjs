@@ -921,6 +921,22 @@ function assignSeasons(videos) {
     phaseOrder.sort((a, b) =>
       ((a === group[0].seriesSlug ? 0 : 1) - (b === group[0].seriesSlug ? 0 : 1)) ||
       phaseFirstSeen(a).localeCompare(phaseFirstSeen(b)));
+    // Fase espúria: segmento de título tipo "Naruto vs Neji" vira fase
+    // própria com 1 vídeo e cria uma "temporada" fantasma entre o
+    // clássico e o Shippuden. Fase com <=2 vídeos em série grande funde
+    // na fase-base; ela reaparece se ganhar vídeos de verdade.
+    if (group.length >= 20) {
+      const counts = new Map();
+      for (const v of group) counts.set(v.rawSeriesSlug || v.seriesSlug, (counts.get(v.rawSeriesSlug || v.seriesSlug) || 0) + 1);
+      const base = group[0].seriesSlug;
+      for (const v of group) {
+        const ph = v.rawSeriesSlug || v.seriesSlug;
+        if (ph !== base && (counts.get(ph) || 0) <= 2) { v.rawSeriesSlug = base; v.rawSeriesName = v.seriesName; }
+      }
+      for (let i = phaseOrder.length - 1; i >= 0; i--) {
+        if (phaseOrder[i] !== base && (counts.get(phaseOrder[i]) || 0) <= 2) phaseOrder.splice(i, 1);
+      }
+    }
     const hasExplicit = group.some(v => v.seasonHint != null);
     for (const v of group) {
       if (v.seasonHint != null) {
@@ -1279,18 +1295,17 @@ async function cinefySeriesForManifest(env, fetchImpl) {
 // Quem define "próximo" é meta.videos[] (ordenado) + defaultVideoId
 // apontando o episódio aberto. Sem videos[], cada VOD é item solto e o
 // player volta p/ a seleção de qualidade do mesmo episódio ao terminar.
-// bingeGroup identifica série+qualidade: o próximo episódio herda a
-// mesma qualidade escolhida, sem ambiguidade entre variantes.
+// bingeGroup é DETERMINÍSTICO por qualidade ("cinefy-1080p"), igual em
+// todo episódio: antes incluía canal/série vindos do cache do isolate,
+// e com cache frio o grupo mudava ("cinefy-1080p") entre um episódio e
+// outro — o cliente não casava a escolha e voltava p/ a seleção.
 // Detalhe de episódio de série responde type "series" (catálogos seguem
 // no Tipo por canal "Cinefy - <canal>"): o cliente ignora videos[]/fila
 // em tipo customizado, então só o type nativo faz aparecer o botão de
 // próximo episódio e emendar. Manifesto declara "series" em types p/
 // o cliente chamar meta/stream dos episódios nesse type.
 function cinefyBingeGroup(entry, height = 0) {
-  const base = entry
-    ? `cinefy-${entry.creatorSlug}-${entry.catalogSeriesSlug || entry.seriesSlug || "serie"}`
-    : "cinefy";
-  return height ? `${base}-${height}p` : base;
+  return height ? `cinefy-${height}p` : "cinefy-auto";
 }
 function cinefyEntryFor(videoId) {
   const cached = cinefyCacheGet("vods:all");
@@ -1308,9 +1323,12 @@ function enrichMetaWithQueue(entry, entries, forceSeries = false) {
   return {
     ...entry.meta,
     type: "series",
-    // Nome da série no detalhe; episódio aberto via defaultVideoId.
+    // Nome da série no detalhe, SEM defaultVideoId: com ele o cliente
+    // pula direto ao episódio e o seletor de temporadas só pisca.
+    // Sem ele abre na série, temporadas antes dos episódios (pedido do
+    // Luciano, ~500 eps). Trade-off: abrir um card de episódio não
+    // pré-seleciona aquele episódio; ele escolhe na lista.
     name: entry.seriesName || entry.meta.name,
-    behaviorHints: { defaultVideoId: entry.meta.id },
     videos: (() => {
       const perSeason = new Map();
       return queue.map(e => {
