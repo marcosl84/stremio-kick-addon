@@ -35,7 +35,10 @@ let cinefyCatalogDebug = {
   feed_creators_count: null,
   videos_by_author_counts: {}, fallback_videos_count: null, metas_count: null,
   last_error_status: null, reason: null, at: null,
-  user_keys: null, subs_metadata_keys: null, creator_id_is_uuid: null
+  user_keys: null, subs_metadata_keys: null, creator_id_is_uuid: null,
+  raw_counts: {}, payload_keys: null, video_keys: null,
+  dropped_live_count: 0, dropped_normalize_count: 0, dropped_duplicate_count: 0,
+  creator_id_fields: null
 };
 // Diagnóstico seguro da última validação GET /v2/auth/@me: status, NOMES de
 // campos da resposta (topo + 1 nível em data/user) e erro curto redigido.
@@ -663,8 +666,22 @@ function normalizeCreator(input) {
     creator.displayName || creator.name || username || slug || input.displayName || input.name,
     "Cinefy"
   );
+  // author= pode esperar outro UUID que não o creator.id (ex.: userId/
+  // authorId do dono do canal): guarda candidatos por NOME de campo.
+  const altIds = [];
+  for (const [field, value] of [
+    ["id", creator.id], ["_id", creator._id], ["userId", creator.userId],
+    ["authorId", creator.authorId], ["creatorId", creator.creatorId],
+    ["channelId", creator.channelId], ["ownerId", creator.ownerId],
+    ["input.creatorId", input.creatorId], ["input.authorId", input.authorId],
+    ["input.userId", input.userId], ["input.channelId", input.channelId]
+  ]) {
+    const v = text(value);
+    if (v && !altIds.some(a => a.value === v)) altIds.push({ field, value: v });
+  }
   return {
     id,
+    altIds,
     slug,
     username,
     name,
@@ -681,8 +698,12 @@ function normalizeVideo(input, fallbackCreator = null) {
   const id = text(video.id || input.id);
   if (!id) return null;
   const creator = normalizeCreator(video.creator || video.author || video.user || video.channel || {}) || fallbackCreator;
-  const live = video.type === "live" || video.isLive === true || video.live === true ||
-    video.visibility === "live" || Boolean(video.liveStartedAt && !video.liveEndedAt);
+  // Só descarta live EM ANDAMENTO: VOD de live encerrada (liveStream
+  // preenchido, liveEndedAt, type "live") e vídeo comum (liveStream:null,
+  // status:"active", visibility:"public") NÃO são live.
+  const liveStreamStatus = text(video.liveStream?.status).toLowerCase();
+  const live = video.isLive === true || video.live === true ||
+    ["live", "online", "streaming", "in_progress", "started"].includes(liveStreamStatus);
   const media = video.media || {};
   const published = video.publishedAt || video.createdAt || video.uploadedAt || video.date || "";
   const date = published ? new Date(published) : null;
@@ -784,7 +805,10 @@ async function getCinefyCatalog(env, fetchImpl, search = "") {
       feed_creators_count: null,
       videos_by_author_counts: {}, fallback_videos_count: null, metas_count: 0,
       last_error_status: null, reason: "no_session", at: new Date().toISOString(),
-      user_keys: null, subs_metadata_keys: null, creator_id_is_uuid: null
+      user_keys: null, subs_metadata_keys: null, creator_id_is_uuid: null,
+      raw_counts: {}, payload_keys: null, video_keys: null,
+      dropped_live_count: 0, dropped_normalize_count: 0, dropped_duplicate_count: 0,
+      creator_id_fields: null
     };
     return { metas: [] };
   }
@@ -798,14 +822,19 @@ async function getCinefyCatalog(env, fetchImpl, search = "") {
       feed_creators_count: null,
     videos_by_author_counts: {}, fallback_videos_count: null, metas_count: null,
     last_error_status: null, reason: null, at: new Date().toISOString(),
-    user_keys: null, subs_metadata_keys: null, creator_id_is_uuid: null
+    user_keys: null, subs_metadata_keys: null, creator_id_is_uuid: null,
+    raw_counts: {}, payload_keys: null, video_keys: null,
+    dropped_live_count: 0, dropped_normalize_count: 0, dropped_duplicate_count: 0,
+    creator_id_fields: null
   };
   const creators = await getSubscribedCreators(session, token, fetchImpl);
   const videos = [];
   const seen = new Set();
   const pushVideo = (input, creator) => {
     const video = normalizeVideo(input, creator);
-    if (!video || video.live || seen.has(video.id)) return false;
+    if (!video) { cinefyCatalogDebug.dropped_normalize_count += 1; return false; }
+    if (video.live) { cinefyCatalogDebug.dropped_live_count += 1; return false; }
+    if (seen.has(video.id)) { cinefyCatalogDebug.dropped_duplicate_count += 1; return false; }
     seen.add(video.id);
     videos.push(video);
     return true;
@@ -835,10 +864,25 @@ async function getCinefyCatalog(env, fetchImpl, search = "") {
       try {
         const payload = await fetchCinefyJson(path, auth, fetchImpl);
         const items = asArray(payload);
+        // Brutos antes de qualquer filtro + nomes de campos (sem valores):
+        // distingue "API retornou 0" de "filtro/normalização descartou".
+        cinefyCatalogDebug.raw_counts[label + suffix] =
+          (cinefyCatalogDebug.raw_counts[label + suffix] || 0) + items.length;
+        if (!cinefyCatalogDebug.payload_keys && payload && typeof payload === "object") {
+          cinefyCatalogDebug.payload_keys =
+            Object.keys(payload).map(safeKeyName).filter(Boolean).slice(0, 20);
+        }
+        if (!cinefyCatalogDebug.video_keys && items[0] && typeof items[0] === "object") {
+          cinefyCatalogDebug.video_keys =
+            Object.keys(items[0]).map(safeKeyName).filter(Boolean).slice(0, 40);
+        }
         recordCount(label + suffix, items.length);
         if (items.length) {
-          for (const item of items) pushVideo(item, creator);
-          return items.length;
+          let pushed = 0;
+          for (const item of items) if (pushVideo(item, creator)) pushed += 1;
+          // Só para de tentar outros identificadores se algo entrou de
+          // fato; brutos todos descartados não encerram a busca.
+          if (pushed) return pushed;
         }
       } catch (error) {
         recordCount(label + suffix, 0);
@@ -855,11 +899,15 @@ async function getCinefyCatalog(env, fetchImpl, search = "") {
   // extraído tem formato UUID, sem expor o valor.
   if (creators.length) {
     cinefyCatalogDebug.creator_id_is_uuid = UUID_RE.test(String(creators[0].id || ""));
+    // Quais campos de id existem e se são UUID (nomes só, sem valores):
+    // creator.id pode ser UUID do canal, mas author= esperar o do usuário.
+    cinefyCatalogDebug.creator_id_fields = (creators[0].altIds || [])
+      .map(a => `${a.field}:${UUID_RE.test(a.value) ? "uuid" : "other"}`);
   }
   for (const creator of creators) {
     if (callsLeft <= 0 || authBlocked) break;
     const identifiers = [
-      ["id", creator.id],
+      ...(creator.altIds || []).map(a => [a.field, a.value]),
       ["slug", creator.slug],
       ["username", creator.username]
     ].filter(([, value], index, all) =>
@@ -899,9 +947,11 @@ async function getCinefyCatalog(env, fetchImpl, search = "") {
         const items = asArray(payload);
         cinefyCatalogDebug.fallback_videos_count =
           (cinefyCatalogDebug.fallback_videos_count || 0) + items.length;
+        cinefyCatalogDebug.raw_counts[`fallback:${version}`] = items.length;
         for (const item of items) {
           const video = normalizeVideo(item);
-          if (!video || video.live) continue;
+          if (!video) { cinefyCatalogDebug.dropped_normalize_count += 1; continue; }
+          if (video.live) { cinefyCatalogDebug.dropped_live_count += 1; continue; }
           const match = [video.creatorId, video.creatorName]
             .some(v => v && keys.has(String(v).toLowerCase()));
           if (match && !seen.has(video.id)) { seen.add(video.id); videos.push(video); }
@@ -1098,7 +1148,8 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
           login_attempt: { ...cinefyLoginAttempt },
           me_attempt: { ...cinefyMeAttempt },
           catalog_debug: { ...cinefyCatalogDebug,
-            videos_by_author_counts: { ...cinefyCatalogDebug.videos_by_author_counts } } } },
+            videos_by_author_counts: { ...cinefyCatalogDebug.videos_by_author_counts },
+            raw_counts: { ...cinefyCatalogDebug.raw_counts } } } },
       200, { "Cache-Control": "no-store" }
     );
   }
