@@ -1,1 +1,66 @@
-{"background": "https://kick.com/og-image.jpg", "behaviorHints": {"configurable": true, "configurationRequired": false}, "catalogs": [{"extra": [{"isRequired": false, "name": "search"}], "id": "kick_live", "name": "Kick - Ao Vivo", "type": "live"}, {"extra": [{"isRequired": false, "name": "search"}], "id": "kick_vod", "name": "Kick - VOD", "type": "other"}, {"extra": [{"isRequired": false, "name": "search"}], "id": "cinefy_vods", "name": "Cinefy - VODs assinados", "type": "movie"}], "description": "Canais ao vivo da Kick.com, Twitch e Cinefy para o Stremio", "id": "com.stremio.kickaddon", "idPrefixes": ["kick_", "cinefy_", "cinefy_video_"], "logo": "https://kick.com/favicon.ico", "name": "Kick Live", "resources": ["catalog", "meta", "stream"], "types": ["live", "other", "movie"], "version": "1.6.0"}
+{
+  "background": "https://kick.com/og-image.jpg",
+  "behaviorHints": {
+    "configurable": true,
+    "configurationRequired": false
+  },
+  "catalogs": [
+    {
+      "extra": [
+        {
+          "isRequired": false,
+          "name": "search"
+        }
+      ],
+      "id": "kick_live",
+      "name": "Kick - Ao Vivo",
+      "type": "live"
+    },
+    {
+      "extra": [
+        {
+          "isRequired": false,
+          "name": "search"
+        }
+      ],
+      "id": "kick_vod",
+      "name": "Kick - VOD",
+      "type": "other"
+    },
+    {
+      "extra": [
+        {
+          "name": "search",
+          "isRequired": false
+        },
+        {
+          "name": "skip",
+          "isRequired": false
+        }
+      ],
+      "id": "cinefy_vods",
+      "name": "VODs assinados",
+      "type": "Cinefy"
+    }
+  ],
+  "description": "Canais ao vivo da Kick.com, Twitch e Cinefy para o Stremio",
+  "id": "com.stremio.kickaddon",
+  "idPrefixes": [
+    "kick_",
+    "cinefy_",
+    "cinefy_video_"
+  ],
+  "logo": "https://kick.com/favicon.ico",
+  "name": "Kick Live",
+  "resources": [
+    "catalog",
+    "meta",
+    "stream"
+  ],
+  "types": [
+    "live",
+    "other",
+    "Cinefy"
+  ],
+  "version": "1.7.0"
+}
