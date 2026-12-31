@@ -3769,7 +3769,7 @@ async function fetchManifestWithCinefy(url, env, fetchImpl, ctx = null) {
   const response = await fetchStaticAsset(url, env, fetchImpl);
   try {
     const manifest = await response.clone().json();
-    manifest.version = "1.14.4";
+    manifest.version = "1.14.5";
     manifest.idPrefixes = Array.from(
       new Set([...(manifest.idPrefixes || []), "cinefy_", "cinefy_video_",
         "cinefy_serie_", "cinefy_canal_"])
@@ -4023,7 +4023,11 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch, ctx = 
           "Cache-Control": "no-store, max-age=0"
         });
       }
-      return jsonResponse({ meta }, 200, { "Cache-Control": "no-store, max-age=0" });
+      // cacheMaxAge curto também na meta: sem ele o app guarda a
+      // tela da série/canal por muito tempo e episódio novo (ou lista
+      // parcial de uma remontagem) fica "congelado" no aparelho.
+      return jsonResponse({ meta, cacheMaxAge: 300, staleRevalidate: 600 },
+        200, { "Cache-Control": "no-store, max-age=0" });
     } catch (error) {
       console.error("Cinefy meta failed:", error.message);
       return jsonResponse({ error: "Cinefy is temporarily unavailable" }, 502, {
