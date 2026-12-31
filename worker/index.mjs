@@ -8,11 +8,23 @@ const CINEFY_CACHE_MS = 30_000;
 const CINEFY_SESSION_VALID_MS = 5 * 60_000;
 const CINEFY_LOGIN_COOLDOWN_MS = 5 * 60_000;
 const CINEFY_LOGIN_PATH = "/v2/auth/login";
+// Campos de plataforma que a API espera (mesmos do @me); o login respondeu
+// 422 "Erro de validação" só com {email,password}, então vão no corpo e na query.
+const CINEFY_PLATFORM_FIELDS = {
+  platform: "web",
+  platformLang: "pt-BR",
+  platformTimeZone: "America/Sao_Paulo",
+  screenWidth: 1440,
+  screenHeight: 1200
+};
+const CINEFY_PLATFORM_QUERY =
+  "platform=web&platformLang=pt-BR&platformTimeZone=America%2FSao_Paulo" +
+  "&screenWidth=1440&screenHeight=1200";
 // Sessão obtida por login automático, só em memória do isolate (nunca em código/log).
 let cinefySession = { token: "", at: 0, validatedAt: 0, me: null };
 let cinefyLoginCooldownUntil = 0;
 // Diagnóstico seguro da última tentativa de login (sem email/senha/token).
-let cinefyLoginAttempt = { status: null, error: null, endpoint: null, at: null };
+let cinefyLoginAttempt = { status: null, error: null, validation: null, endpoint: null, at: null };
 // Cache curto em memória do isolate; nunca guarda o token, só respostas públicas já normalizadas.
 const cinefyCache = new Map();
 const KICK_HEADERS = {
@@ -255,13 +267,61 @@ function extractLoginToken(response, payload) {
   for (const c of candidates) if (typeof c === "string" && c.trim()) return c.trim().replace(/^Bearer\s+/i, "");
   return "";
 }
+function redactSecrets(text, secrets) {
+  let msg = typeof text === "string" ? text : "";
+  for (const s of secrets) if (s) msg = msg.split(s).join("[redacted]");
+  return msg.replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, "[redacted]").replace(/\s+/g, " ").trim();
+}
 function safeLoginError(payload, secrets) {
   const raw = payload?.message || payload?.error?.message || payload?.error ||
     payload?.data?.message || "";
-  let msg = typeof raw === "string" ? raw : "";
-  for (const s of secrets) if (s) msg = msg.split(s).join("[redacted]");
-  msg = msg.replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, "[redacted]").replace(/\s+/g, " ").trim();
+  const msg = redactSecrets(typeof raw === "string" ? raw : "", secrets);
   return msg ? msg.slice(0, 200) : null;
+}
+// Detalhes de validação (422) de forma segura: só nomes de campos e mensagens
+// curtas, com segredos/e-mails redigidos. Aceita os formatos comuns:
+// errors/details/issues/fields como lista de strings, lista de objetos
+// {field|path|property, message|msg|error} ou mapa campo -> mensagem(ns).
+function safeValidationDetails(payload, secrets) {
+  const sources = [payload, payload?.data, payload?.error]
+    .filter(s => s && typeof s === "object");
+  const out = [];
+  const push = (field, message) => {
+    if (out.length >= 10) return;
+    const safeField = redactSecrets(String(field || ""), secrets)
+      .replace(/[^\w.\-]/g, "").slice(0, 60) || null;
+    const safeMessage = redactSecrets(String(message || ""), secrets).slice(0, 120) || null;
+    if (safeField || safeMessage) out.push({ field: safeField, message: safeMessage });
+  };
+  for (const source of sources) {
+    for (const key of ["errors", "details", "issues", "fields"]) {
+      const value = source[key];
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          if (typeof item === "string") push(null, item);
+          else if (item && typeof item === "object") {
+            const field = item.field || item.property || item.name ||
+              (Array.isArray(item.path) ? item.path.join(".") : item.path);
+            const message = item.message || item.msg ||
+              (typeof item.error === "string" ? item.error : null) ||
+              (item.constraints && typeof item.constraints === "object"
+                ? Object.values(item.constraints).filter(v => typeof v === "string").join("; ")
+                : null);
+            push(field, message);
+          }
+        }
+      } else if (value && typeof value === "object") {
+        for (const [field, messages] of Object.entries(value)) {
+          if (Array.isArray(messages)) {
+            for (const m of messages) push(field, typeof m === "string" ? m : m?.message);
+          } else if (typeof messages === "string") push(field, messages);
+          else if (messages && typeof messages === "object") push(field, messages.message);
+        }
+      }
+    }
+    if (out.length) break;
+  }
+  return out.length ? out : null;
 }
 async function cinefyLoginAttemptOnce(path, body, secrets, fetchImpl) {
   const response = await fetchImpl(`${CINEFY_API_BASE}${path}`, {
@@ -276,6 +336,7 @@ async function cinefyLoginAttemptOnce(path, body, secrets, fetchImpl) {
     status: response.status,
     error: token ? null : (safeLoginError(payload, secrets) ||
       (response.ok ? "login ok sem token na resposta" : `HTTP ${response.status}`)),
+    validation: token ? null : safeValidationDetails(payload, secrets),
     endpoint: `POST ${path}`,
     at: new Date().toISOString()
   };
@@ -286,18 +347,20 @@ async function cinefyLogin(env, fetchImpl) {
   if (!email || !password || Date.now() < cinefyLoginCooldownUntil) return "";
   const secrets = [email, password];
   try {
+    const loginPath = `${CINEFY_LOGIN_PATH}?${CINEFY_PLATFORM_QUERY}`;
     let result = await cinefyLoginAttemptOnce(
-      CINEFY_LOGIN_PATH, { email, password }, secrets, fetchImpl);
-    // No máximo UMA variação, só em 400/404, baseada nas pistas do código
-    // antigo (probe-auth-attempts.js): 404 sugere rota v1; 400 sugere campo
-    // username em vez de email. Nunca em 401/403 (credencial), para não
-    // multiplicar tentativas contra a conta.
+      loginPath, { email, password, ...CINEFY_PLATFORM_FIELDS }, secrets, fetchImpl);
+    // No máximo UMA variação, só em 400/404/422: 404 sugere rota v1;
+    // 400/422 (validação) sugere campo username em vez de email. Nunca em
+    // 401/403 (credencial), para não multiplicar tentativas contra a conta.
     if (!result.token && result.status === 404) {
       result = await cinefyLoginAttemptOnce(
-        "/v1/auth/login", { email, password }, secrets, fetchImpl);
-    } else if (!result.token && result.status === 400) {
+        `/v1/auth/login?${CINEFY_PLATFORM_QUERY}`,
+        { email, password, ...CINEFY_PLATFORM_FIELDS }, secrets, fetchImpl);
+    } else if (!result.token && (result.status === 400 || result.status === 422)) {
       result = await cinefyLoginAttemptOnce(
-        CINEFY_LOGIN_PATH, { username: email, password }, secrets, fetchImpl);
+        loginPath, { username: email, password, ...CINEFY_PLATFORM_FIELDS },
+        secrets, fetchImpl);
     }
     if (!result.token) throw new Error(`Cinefy login returned HTTP ${result.status}`);
     cinefySession = { token: result.token, at: Date.now(), validatedAt: 0, me: null };
@@ -306,7 +369,8 @@ async function cinefyLogin(env, fetchImpl) {
     if (!cinefyLoginAttempt.at ||
         Date.now() - Date.parse(cinefyLoginAttempt.at) > 60_000) {
       cinefyLoginAttempt = { status: null, error: "falha de rede no login",
-        endpoint: `POST ${CINEFY_LOGIN_PATH}`, at: new Date().toISOString() };
+        validation: null, endpoint: `POST ${CINEFY_LOGIN_PATH}`,
+        at: new Date().toISOString() };
     }
     cinefyLoginCooldownUntil = Date.now() + CINEFY_LOGIN_COOLDOWN_MS;
     console.warn("Cinefy automatic login failed:", error.message);
