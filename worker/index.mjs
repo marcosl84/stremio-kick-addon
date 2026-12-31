@@ -684,6 +684,18 @@ function channelArtUrl(value, kind) {
   return "";
 }
 function avatarUrl(value) { return channelArtUrl(value, "avatars"); }
+// Arte temática da série (escolha do Luciano: arte buscada na
+// internet p/ identificar a série no card; banner do canal ficou
+// "sem alma"). Mapa extensível por slug do nome normalizado da
+// série; URLs validadas com HEAD 200 image/jpeg em 2026-12-31.
+// Sem arte mapeada, fallback p/ banner/avatar do canal.
+const SERIES_ART = {
+  "naruto": "https://i.pinimg.com/originals/82/6d/90/826d9043a4e3723e64bb6cd4e9c1e27c.jpg",
+  "naruto-shippuden": "https://i.pinimg.com/originals/82/6d/90/826d9043a4e3723e64bb6cd4e9c1e27c.jpg",
+  "attack-on-titan": "https://animalwindfest.co.uk/images/series/attack-on-titan/poster.jpg"
+};
+function seriesArtUrl(slug) { return SERIES_ART[slug] || ""; }
+
 function bannerUrl(value) { return channelArtUrl(value, "banners"); }
 
 function normalizeCreator(input) {
@@ -1310,6 +1322,7 @@ function seriesQueueFor(entry, entries) {
 }
 function seriesPreviewMeta(entry, queue) {
   const first = queue[0];
+  const seriesArt = seriesArtUrl(entry.catalogSeriesSlug || entry.seriesSlug);
   const seasons = new Set(queue.map(e => e.season || 1)).size;
   const years = queue.map(e => String(e.publishedAt || "").slice(0, 4))
     .filter(y => /^\d{4}$/.test(y)).sort();
@@ -1317,13 +1330,15 @@ function seriesPreviewMeta(entry, queue) {
     id: cinefySeriesId(entry),
     type: "series",
     name: entry.seriesName || first.meta.name,
-    // Capa do card/meta da série é a arte do CANAL (banner, senão
-    // avatar), sem info de episódio: thumbnail do 1º episódio diz
-    // "Episódios 1 a 9" e confunde. Sem arte do canal, fallback p/
-    // thumbnail atual. Episódios mantêm thumbnail própria.
-    poster: entry.creatorBackground || entry.creatorPoster || first.meta.poster,
-    posterShape: entry.creatorBackground || !entry.creatorPoster ? "landscape" : "square",
-    background: entry.creatorBackground || entry.creatorPoster ||
+    // Capa do card/meta da série: arte temática da série quando
+    // mapeada (identifica a série), senão arte do CANAL (banner,
+    // senão avatar), sem info de episódio — thumbnail do 1º
+    // episódio diz "Episódios 1 a 9" e confunde. Sem nenhuma arte,
+    // fallback p/ thumbnail atual. Episódios mantêm thumbnail.
+    poster: seriesArt || entry.creatorBackground || entry.creatorPoster || first.meta.poster,
+    posterShape: seriesArt ? "poster"
+      : (entry.creatorBackground || !entry.creatorPoster ? "landscape" : "square"),
+    background: seriesArt || entry.creatorBackground || entry.creatorPoster ||
       first.meta.background || first.meta.poster,
     description: [entry.creatorName,
       `${queue.length} vídeos`,
