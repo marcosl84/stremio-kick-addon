@@ -5,6 +5,14 @@ const CINEFY_WEB_BASE = "https://cinefy.gg";
 const CINEFY_VALIDATE_PATH =
   "/v2/auth/@me?platform=web&platformLang=pt-BR&platformTimeZone=America%2FSao_Paulo&screenWidth=1440&screenHeight=1200";
 const CINEFY_CACHE_MS = 30_000;
+// VODs por autor SEM collapse (collapse=true agrupa: 4 itens; sem ele são
+// todos, ex.: total 193 em 7 páginas de 30). Pagina até cobrir o total,
+// com teto de 10 páginas (300 vídeos) por criador.
+const CINEFY_VIDEOS_PER_PAGE = 30;
+const CINEFY_MAX_PAGES_PER_CREATOR = 10;
+// Teto global de chamadas de listagem por montagem do catálogo: acomoda a
+// paginação de alguns criadores sem explodir (cache de 30s ajuda no resto).
+const CINEFY_MAX_LISTING_CALLS = 80;
 const CINEFY_SESSION_VALID_MS = 5 * 60_000;
 const CINEFY_LOGIN_COOLDOWN_MS = 5 * 60_000;
 const CINEFY_LOGIN_PATH = "/v2/auth/login";
@@ -607,6 +615,27 @@ function asArray(value) {
   return [];
 }
 
+// Total/páginas da listagem, em qualquer dos formatos comuns da API
+// (topo, meta ou pagination). Sem metadado, quem chama decide pelo
+// tamanho da página (página cheia = pode haver próxima).
+function paginationInfo(payload) {
+  const sources = [payload, payload?.meta, payload?.pagination, payload?.data]
+    .filter(s => s && typeof s === "object" && !Array.isArray(s));
+  let total = null;
+  let pages = null;
+  for (const source of sources) {
+    if (total === null) {
+      const value = Number(source.total ?? source.totalCount ?? source.totalItems ?? source.count);
+      if (Number.isFinite(value) && value >= 0) total = value;
+    }
+    if (pages === null) {
+      const value = Number(source.totalPages ?? source.pages ?? source.lastPage ?? source.pageCount);
+      if (Number.isFinite(value) && value > 0) pages = value;
+    }
+  }
+  return { total, pages };
+}
+
 function text(value, fallback = "") {
   const out = String(value ?? "").replace(/\s+/g, " ").trim();
   return out || fallback;
@@ -797,7 +826,8 @@ async function getSubscribedCreators(session, token, fetchImpl) {
   return creators;
 }
 
-async function getCinefyCatalog(env, fetchImpl, search = "") {
+async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0) {
+  const skipCount = Math.max(0, Math.floor(Number(skip) || 0));
   const session = await ensureCinefySession(env, fetchImpl);
   if (!cinefyHasAuth(session)) {
     cinefyCatalogDebug = {
@@ -813,9 +843,11 @@ async function getCinefyCatalog(env, fetchImpl, search = "") {
     return { metas: [] };
   }
   const token = cinefyAuth(session);
+  // Cache guarda a lista COMPLETA; o skip do Stremio (páginas de 100)
+  // fatia na saída, sem remontar o catálogo a cada página.
   const cacheKey = `vods:${search.toLowerCase()}`;
   const cached = cinefyCacheGet(cacheKey);
-  if (cached) return cached;
+  if (cached) return { metas: cached.metas.slice(skipCount) };
 
   cinefyCatalogDebug = {
     subscriptions_count: null, subscription_keys: null, creator_keys: null,
@@ -840,25 +872,28 @@ async function getCinefyCatalog(env, fetchImpl, search = "") {
     return true;
   };
 
-  // VODs de cada canal assinado. Código antigo: GET
-  // /v1/videos?perPage=20&author=<id>&sortedOrder=desc&collapse=true,
-  // chamando com id sem prefixo OU slug OU username OU name. Aqui tenta
-  // author= com id (UUID), depois slug/username — parando no primeiro
-  // que retornar vídeos. Se ainda zero, endpoints de canal (máx. 3).
-  // Teto total de chamadas mantido; 401/403 interrompe tudo.
-  let callsLeft = 36;
+  // VODs de cada canal assinado, TODOS os vídeos (sem collapse=true, que
+  // agrupava em poucos itens): GET /v1/videos?perPage=30&page=N&author=<id>
+  // &sortedOrder=desc, paginando até cobrir o total (ou teto de páginas).
+  // Tenta author= com id (UUID), depois slug/username — parando no
+  // primeiro identificador que retornar vídeos. Se ainda zero, endpoints
+  // de canal (máx. 3), também paginados. 401/403 nas duas vias interrompe.
+  let callsLeft = CINEFY_MAX_LISTING_CALLS;
   let authBlocked = false;
   const recordCount = (label, count) => {
     cinefyCatalogDebug.videos_by_author_counts[label] =
       (cinefyCatalogDebug.videos_by_author_counts[label] || 0) + count;
   };
-  const tryListing = async (label, path, creator) => {
-    if (callsLeft <= 0 || authBlocked) return 0;
-    // 1ª tentativa autenticada; se vier 0/erro, repete SEM headers de
-    // autenticação (a listagem /v1/videos é pública e o header pode
-    // quebrar a consulta). Só bloqueia em 401/403 se as duas falharem.
+  // Uma página da listagem. Na 1ª página tenta autenticado e, se vier
+  // 0/erro, repete SEM autenticação (a listagem /v1/videos é pública e o
+  // header pode quebrar a consulta); nas seguintes usa só a via que
+  // funcionou. Retorna { items, pushed, total, pages, auth } ou null.
+  const fetchListingPage = async (label, path, creator, preferredAuth) => {
+    const attempts = preferredAuth === undefined
+      ? [["", token], [":public", ""]]
+      : [[preferredAuth ? "" : ":public", preferredAuth]];
     let lastStatus = null;
-    for (const [suffix, auth] of [["", token], [":public", ""]]) {
+    for (const [suffix, auth] of attempts) {
       if (callsLeft <= 0) break;
       callsLeft -= 1;
       try {
@@ -880,10 +915,9 @@ async function getCinefyCatalog(env, fetchImpl, search = "") {
         if (items.length) {
           let pushed = 0;
           for (const item of items) if (pushVideo(item, creator)) pushed += 1;
-          // Só para de tentar outros identificadores se algo entrou de
-          // fato; brutos todos descartados não encerram a busca.
-          if (pushed) return pushed;
+          return { items: items.length, pushed, auth, ...paginationInfo(payload) };
         }
+        lastStatus = null;
       } catch (error) {
         recordCount(label + suffix, 0);
         lastStatus = error.status || null;
@@ -892,7 +926,33 @@ async function getCinefyCatalog(env, fetchImpl, search = "") {
       }
     }
     if (lastStatus === 401 || lastStatus === 403) authBlocked = true;
-    return 0;
+    return null;
+  };
+  // Listagem paginada de um criador: páginas 1..N (perPage=30) até cobrir
+  // o total informado, a página vir incompleta/vazia ou bater o teto de
+  // páginas/chamadas. Retorna quantos vídeos entraram de fato.
+  const tryListing = async (label, basePath, creator) => {
+    if (callsLeft <= 0 || authBlocked) return 0;
+    const separator = basePath.includes("?") ? "&" : "?";
+    let pushedTotal = 0;
+    let rawTotal = 0;
+    let workingAuth;
+    for (let page = 1; page <= CINEFY_MAX_PAGES_PER_CREATOR; page += 1) {
+      if (callsLeft <= 0 || authBlocked) break;
+      const result = await fetchListingPage(
+        label, `${basePath}${separator}page=${page}`, creator, workingAuth);
+      if (!result) break;
+      workingAuth = result.auth;
+      pushedTotal += result.pushed;
+      rawTotal += result.items;
+      // Só para de tentar outros identificadores se algo entrou de fato;
+      // brutos todos descartados na 1ª página não encerram a busca.
+      if (page === 1 && !pushedTotal) break;
+      if (result.items < CINEFY_VIDEOS_PER_PAGE) break;
+      if (result.total !== null && rawTotal >= result.total) break;
+      if (result.pages !== null && page >= result.pages) break;
+    }
+    return pushedTotal;
   };
   // author= espera o UUID do criador (slug retorna vazio na API pública):
   // tenta id primeiro, depois slug/username. Debug registra só se o id
@@ -916,7 +976,7 @@ async function getCinefyCatalog(env, fetchImpl, search = "") {
     for (const [kind, value] of identifiers) {
       found = await tryListing(
         `author:${kind}`,
-        `/v1/videos?perPage=30&author=${encodeURIComponent(value)}&sortedOrder=desc&collapse=true`,
+        `/v1/videos?perPage=${CINEFY_VIDEOS_PER_PAGE}&author=${encodeURIComponent(value)}&sortedOrder=desc`,
         creator);
       if (found || authBlocked) break;
     }
@@ -925,9 +985,9 @@ async function getCinefyCatalog(env, fetchImpl, search = "") {
       if (channelKey) {
         const encoded = encodeURIComponent(channelKey);
         for (const [label, path] of [
-          ["channel:v1/creators/videos", `/v1/creators/${encoded}/videos?perPage=30&sortedOrder=desc`],
-          ["channel:v2/creators/videos", `/v2/creators/${encoded}/videos?perPage=30&sortedOrder=desc`],
-          ["channel:v1/users/videos", `/v1/users/${encoded}/videos?perPage=30&sortedOrder=desc`]
+          ["channel:v1/creators/videos", `/v1/creators/${encoded}/videos?perPage=${CINEFY_VIDEOS_PER_PAGE}&sortedOrder=desc`],
+          ["channel:v2/creators/videos", `/v2/creators/${encoded}/videos?perPage=${CINEFY_VIDEOS_PER_PAGE}&sortedOrder=desc`],
+          ["channel:v1/users/videos", `/v1/users/${encoded}/videos?perPage=${CINEFY_VIDEOS_PER_PAGE}&sortedOrder=desc`]
         ]) {
           found = await tryListing(label, path, creator);
           if (found || authBlocked) break;
@@ -943,7 +1003,7 @@ async function getCinefyCatalog(env, fetchImpl, search = "") {
     for (const version of ["v1", "v2"]) {
       try {
         const payload = await fetchCinefyJson(
-          `/${version}/videos?perPage=30&sortedOrder=desc`, token, fetchImpl);
+          `/${version}/videos?perPage=${CINEFY_VIDEOS_PER_PAGE}&sortedOrder=desc`, token, fetchImpl);
         const items = asArray(payload);
         cinefyCatalogDebug.fallback_videos_count =
           (cinefyCatalogDebug.fallback_videos_count || 0) + items.length;
@@ -972,7 +1032,8 @@ async function getCinefyCatalog(env, fetchImpl, search = "") {
     : videos;
   cinefyCatalogDebug.metas_count = filtered.length;
   cinefyCatalogDebug.at = new Date().toISOString();
-  return cinefyCacheSet(cacheKey, { metas: filtered.map(videoMeta) });
+  const full = cinefyCacheSet(cacheKey, { metas: filtered.map(videoMeta) });
+  return { metas: full.metas.slice(skipCount) };
 }
 
 async function getCinefyMeta(kind, id, env, fetchImpl) {
@@ -1064,7 +1125,10 @@ const CINEFY_CATALOG = {
   type: "movie",
   id: "cinefy_vods",
   name: "Cinefy - VODs assinados",
-  extra: [{ name: "search", isRequired: false }]
+  extra: [
+    { name: "search", isRequired: false },
+    { name: "skip", isRequired: false }
+  ]
 };
 
 async function fetchManifestWithCinefy(url, env, fetchImpl) {
@@ -1168,14 +1232,16 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
   // Catálogo Cinefy (VODs assinados): /catalog/movie/cinefy_vods.json;
   // rota antiga cinefy_live responde os mesmos VODs p/ instalações antigas.
   const cinefyCatalogMatch = url.pathname.match(
-    /^\/catalog\/(?:movie|live)\/cinefy_(?:vods|live)(?:\/search=([^/]+))?\.json$/i
+    /^\/catalog\/(?:movie|live)\/cinefy_(?:vods|live)(?:\/([^/]+))?\.json$/i
   );
   if (cinefyCatalogMatch) {
-    const search = cinefyCatalogMatch[1]
-      ? decodeURIComponent(cinefyCatalogMatch[1].replace(/\+/g, " "))
-      : url.searchParams.get("search") || "";
+    // Extras do Stremio vêm no caminho: /skip=100.json,
+    // /search=texto&skip=100.json (query string também aceita).
+    const extras = new URLSearchParams(cinefyCatalogMatch[1] || "");
+    const search = extras.get("search") || url.searchParams.get("search") || "";
+    const skip = Number(extras.get("skip") ?? url.searchParams.get("skip")) || 0;
     try {
-      const body = await getCinefyCatalog(env, fetchImpl, search);
+      const body = await getCinefyCatalog(env, fetchImpl, search, skip);
       return jsonResponse(body, 200, { "Cache-Control": "no-store, max-age=0" });
     } catch (error) {
       console.error("Cinefy catalog failed:", error.message);
