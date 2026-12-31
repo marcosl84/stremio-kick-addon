@@ -51,6 +51,10 @@ let cinefyCatalogDebug = {
 // Diagnóstico seguro da última validação GET /v2/auth/@me: status, NOMES de
 // campos da resposta (topo + 1 nível em data/user) e erro curto redigido.
 let cinefyMeAttempt = { status: null, response_keys: null, error: null, at: null };
+// Diagnóstico seguro da última resolução de stream: status/chaves por fonte,
+// playback_found e host do playback — nunca URL assinada nem token.
+let cinefyStreamDebug = { video_id: null, detail_status: {}, detail_keys: null,
+  watch_status: null, playback_found: false, playback_host: null, source: null, at: null };
 // Cache curto em memória do isolate; nunca guarda o token, só respostas públicas já normalizadas.
 const cinefyCache = new Map();
 const KICK_HEADERS = {
@@ -1054,36 +1058,48 @@ async function getCinefyMeta(kind, id, env, fetchImpl) {
   return { id: `cinefy_${id}`, type: "movie", name: "Cinefy", genres: ["Cinefy"] };
 }
 
-function extractPlaybackUrl(payload) {
-  const candidates = [
-    payload?.stream?.playbackUrl,
-    payload?.stream?.url,
-    payload?.stream?.hls,
-    payload?.stream?.m3u8,
-    payload?.playbackUrl,
-    payload?.url,
-    payload?.hls,
-    payload?.m3u8,
-    payload?.data?.stream?.playbackUrl,
-    payload?.data?.playbackUrl,
-    payload?.data?.url
-  ];
-  for (const candidate of candidates) {
-    const value = text(candidate);
-    if (/^https:\/\//i.test(value)) return value;
+const CINEFY_PLAYBACK_FIELDS = new Set([
+  "playbackurl", "playback_url", "hlsurl", "hls_url", "hls", "m3u8",
+  "streamurl", "stream_url", "sourceurl", "source_url", "manifesturl",
+  "manifest_url", "playlisturl", "playlist_url", "signedurl", "signed_url"
+]);
+// Busca recursiva (até 4 níveis) por URL https de playback: campo com nome
+// conhecido ou qualquer string terminando em .m3u8 (com query assinada).
+function extractPlaybackUrl(payload, depth = 0) {
+  if (!payload || typeof payload !== "object" || depth > 4) return "";
+  for (const [key, value] of Object.entries(payload)) {
+    if (typeof value === "string") {
+      const v = value.trim();
+      if (!/^https:\/\//i.test(v)) continue;
+      if (CINEFY_PLAYBACK_FIELDS.has(key.toLowerCase())) return v;
+      if (/\.m3u8(\?|$)/i.test(v)) return v;
+    }
+  }
+  for (const value of Object.values(payload)) {
+    if (value && typeof value === "object") {
+      const found = extractPlaybackUrl(value, depth + 1);
+      if (found) return found;
+    }
   }
   return "";
+}
+function playbackHost(url) {
+  try { return new URL(url).hostname; } catch { return null; }
 }
 
 async function extractPlaybackFromWatchPage(videoId, token, fetchImpl) {
   try {
     const response = await fetchImpl(`${CINEFY_WEB_BASE}/watch/${encodeURIComponent(videoId)}`, {
-      headers: cinefyHeaders(token)
+      headers: { ...cinefyHeaders(token), Accept: "text/html" }
     });
+    cinefyStreamDebug.watch_status = response.status;
     if (!response.ok) return "";
-    const html = await response.text();
-    const match = html.match(/https:\/\/[^"'\\\s]+\.m3u8[^"'\\\s]*/i);
-    return match ? match[0].replace(/\\u0026/g, "&") : "";
+    const raw = await response.text();
+    // HTML/RSC do Next.js escapa URLs: \/ e \u0026.
+    const html = raw.replace(/\\\//g, "/").replace(/\\u0026/gi, "&").replace(/&amp;/g, "&");
+    const matches = html.match(/https:\/\/[^"'\\\s<>]+\.m3u8[^"'\\\s<>]*/gi) || [];
+    const signed = matches.find(u => /bcdn_token=|token=|signature=|expires=/i.test(u));
+    return signed || matches[0] || "";
   } catch (error) {
     console.warn("Cinefy watch page failed:", error.message);
     return "";
@@ -1091,17 +1107,43 @@ async function extractPlaybackFromWatchPage(videoId, token, fetchImpl) {
 }
 
 async function resolveCinefyPlayback(videoId, token, fetchImpl) {
-  try {
-    const payload = await fetchCinefyJson(`/v1/video/${encodeURIComponent(videoId)}`, token, fetchImpl);
-    const direct = extractPlaybackUrl(payload?.data || payload) || extractPlaybackUrl(payload);
-    if (direct) return direct;
-  } catch (error) {
-    console.warn("Cinefy playback lookup failed:", error.message);
+  cinefyStreamDebug = { video_id: videoId, detail_status: {}, detail_keys: null,
+    watch_status: null, playback_found: false, playback_host: null, source: null,
+    at: new Date().toISOString() };
+  const paths = [
+    `/v1/video/${encodeURIComponent(videoId)}`,
+    `/v2/videos/${encodeURIComponent(videoId)}`,
+    `/v1/video/${encodeURIComponent(videoId)}/playback`,
+    `/v2/videos/${encodeURIComponent(videoId)}/playback`
+  ];
+  for (const path of paths) {
+    try {
+      const payload = await fetchCinefyJson(path, token, fetchImpl);
+      cinefyStreamDebug.detail_status[path.replace(videoId, "<id>")] = 200;
+      if (!cinefyStreamDebug.detail_keys) {
+        cinefyStreamDebug.detail_keys = loginResponseKeys(payload?.data || payload);
+      }
+      const direct = extractPlaybackUrl(payload);
+      if (direct) {
+        cinefyStreamDebug.playback_found = true;
+        cinefyStreamDebug.playback_host = playbackHost(direct);
+        cinefyStreamDebug.source = path.replace(videoId, "<id>");
+        return direct;
+      }
+    } catch (error) {
+      cinefyStreamDebug.detail_status[path.replace(videoId, "<id>")] = error.status || null;
+    }
   }
-  return extractPlaybackFromWatchPage(videoId, token, fetchImpl);
+  const fromWatch = await extractPlaybackFromWatchPage(videoId, token, fetchImpl);
+  if (fromWatch) {
+    cinefyStreamDebug.playback_found = true;
+    cinefyStreamDebug.playback_host = playbackHost(fromWatch);
+    cinefyStreamDebug.source = "watch-page";
+  }
+  return fromWatch;
 }
 
-async function getCinefyStreams(kind, id, env, fetchImpl) {
+async function getCinefyStreams(kind, id, env, fetchImpl, requestUrl = null) {
   const session = await ensureCinefySession(env, fetchImpl);
   if (!cinefyHasAuth(session)) return { streams: [] };
   const token = cinefyAuth(session);
@@ -1111,14 +1153,54 @@ async function getCinefyStreams(kind, id, env, fetchImpl) {
 
   const playbackUrl = await resolveCinefyPlayback(videoId, token, fetchImpl);
   if (!playbackUrl) return { streams: [] };
+  // Entrega via proxy do próprio Worker: resolve a URL assinada no servidor
+  // (token do usuário nunca vai na URL pública) e reescreve a playlist.
+  const url = requestUrl
+    ? `${requestUrl.origin}/cinefy-proxy/${encodeURIComponent(videoId)}/playlist.m3u8`
+    : playbackUrl;
   return {
     streams: [{
-      url: playbackUrl,
+      url,
       name: "Cinefy",
       title: "Cinefy",
       behaviorHints: { bingeGroup: "cinefy" }
     }]
   };
+}
+
+// Proxy HLS: busca a playlist assinada com a sessão e reescreve URIs
+// relativas/absolutas herdando a query assinada; segmentos vão direto ao CDN.
+async function cinefyProxyPlaylist(videoId, env, fetchImpl) {
+  const session = await ensureCinefySession(env, fetchImpl);
+  if (!cinefyHasAuth(session)) return new Response("Not configured", { status: 404 });
+  const playbackUrl = await resolveCinefyPlayback(videoId, cinefyAuth(session), fetchImpl);
+  if (!playbackUrl) return new Response("Playback not found", { status: 404 });
+  const response = await fetchImpl(playbackUrl, { headers: cinefyHeaders(cinefyAuth(session)) });
+  if (!response.ok) return new Response("Upstream error", { status: 502 });
+  const base = new URL(playbackUrl);
+  const body = (await response.text()).split(/\r?\n/).map(line => {
+    const trimmed = line.trim();
+    if (!trimmed) return line;
+    const rewrite = (uri) => {
+      try {
+        const target = new URL(uri, base);
+        if (!target.search && base.search) target.search = base.search;
+        return target.toString();
+      } catch { return uri; }
+    };
+    if (trimmed.startsWith("#")) {
+      return line.replace(/URI="([^"]+)"/g, (_, uri) => `URI="${rewrite(uri)}"`);
+    }
+    return rewrite(trimmed);
+  }).join("\n");
+  return new Response(body, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/vnd.apple.mpegurl",
+      "Access-Control-Allow-Origin": "*",
+      "Cache-Control": "no-store"
+    }
+  });
 }
 
 const CINEFY_CATALOG = {
@@ -1213,7 +1295,9 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
           me_attempt: { ...cinefyMeAttempt },
           catalog_debug: { ...cinefyCatalogDebug,
             videos_by_author_counts: { ...cinefyCatalogDebug.videos_by_author_counts },
-            raw_counts: { ...cinefyCatalogDebug.raw_counts } } } },
+            raw_counts: { ...cinefyCatalogDebug.raw_counts } },
+          stream_debug: { ...cinefyStreamDebug,
+            detail_status: { ...cinefyStreamDebug.detail_status } } } },
       200, { "Cache-Control": "no-store" }
     );
   }
@@ -1276,11 +1360,21 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
   if (cinefyStreamMatch) {
     const kind = cinefyStreamMatch[2] ? "video" : "creator";
     try {
-      const body = await getCinefyStreams(kind, cinefyStreamMatch[3], env, fetchImpl);
+      const body = await getCinefyStreams(kind, cinefyStreamMatch[3], env, fetchImpl, url);
       return jsonResponse(body, 200, { "Cache-Control": "no-store, max-age=0" });
     } catch (error) {
       console.error("Cinefy stream lookup failed:", error.message);
       return jsonResponse({ streams: [] }, 200, { "Cache-Control": "no-store, max-age=0" });
+    }
+  }
+
+  const cinefyProxyMatch = url.pathname.match(/^\/cinefy-proxy\/([A-Za-z0-9_-]+)\/playlist\.m3u8$/i);
+  if (cinefyProxyMatch) {
+    try {
+      return await cinefyProxyPlaylist(cinefyProxyMatch[1], env, fetchImpl);
+    } catch (error) {
+      console.error("Cinefy proxy failed:", error.message);
+      return new Response("Proxy error", { status: 502 });
     }
   }
 
