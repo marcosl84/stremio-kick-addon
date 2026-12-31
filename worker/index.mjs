@@ -8,18 +8,17 @@ const CINEFY_CACHE_MS = 30_000;
 const CINEFY_SESSION_VALID_MS = 5 * 60_000;
 const CINEFY_LOGIN_COOLDOWN_MS = 5 * 60_000;
 const CINEFY_LOGIN_PATH = "/v2/auth/login";
-// Campos de plataforma que a API espera (mesmos do @me); o login respondeu
-// 422 "Erro de validação" só com {email,password}, então vão no corpo e na query.
-const CINEFY_PLATFORM_FIELDS = {
+// session do login é um OBJETO com os campos de plataforma: com session
+// como string, a API respondeu 422 com validation fields
+// ["session.platform","session.platformLang","session.platformTimeZone",
+//  "session.screenWidth","session.screenHeight"].
+const CINEFY_SESSION_FIELDS = {
   platform: "web",
   platformLang: "pt-BR",
   platformTimeZone: "America/Sao_Paulo",
   screenWidth: 1440,
   screenHeight: 1200
 };
-const CINEFY_PLATFORM_QUERY =
-  "platform=web&platformLang=pt-BR&platformTimeZone=America%2FSao_Paulo" +
-  "&screenWidth=1440&screenHeight=1200";
 // Sessão obtida por login automático, só em memória do isolate (nunca em código/log).
 // sessionId é o identificador gerado no login e guardado junto ao token para
 // eventual reuso nas chamadas autenticadas (só memória; nunca header/cookie/log).
@@ -351,35 +350,21 @@ async function cinefyLogin(env, fetchImpl) {
   if (!email || !password || Date.now() < cinefyLoginCooldownUntil) return "";
   const secrets = [email, password];
   try {
-    const loginPath = `${CINEFY_LOGIN_PATH}?${CINEFY_PLATFORM_QUERY}`;
-    // A API exige um campo session (identificador de sessão/dispositivo
-    // gerado pelo cliente): teste real retornou 422 com validation fields
-    // ["email","session"] sem ele. Um session id novo por tentativa.
-    let sessionId = crypto.randomUUID();
+    // Corpo principal conforme a validação da API: session é objeto com
+    // os campos de plataforma (sem campos soltos, sem query).
+    let sessionId = "";
     let result = await cinefyLoginAttemptOnce(
-      loginPath, { email, password, session: sessionId, ...CINEFY_PLATFORM_FIELDS },
+      CINEFY_LOGIN_PATH,
+      { email, password, session: { ...CINEFY_SESSION_FIELDS } },
       secrets, fetchImpl);
-    // No máximo UMA variação (2 tentativas/requisição), nunca em 401/403
-    // (credencial), para não multiplicar tentativas contra a conta:
-    // 404 sugere rota v1; 422 sugere session como objeto {id} em vez de
-    // string; 400 sugere campo username em vez de email.
-    if (!result.token && result.status === 404) {
+    // No máximo UMA variação (2 tentativas/requisição), só em 422 e nunca
+    // em 401/403 (credencial), para não multiplicar tentativas contra a
+    // conta: adiciona session.id (UUID novo) dentro do objeto session.
+    if (!result.token && result.status === 422) {
       sessionId = crypto.randomUUID();
       result = await cinefyLoginAttemptOnce(
-        `/v1/auth/login?${CINEFY_PLATFORM_QUERY}`,
-        { email, password, session: sessionId, ...CINEFY_PLATFORM_FIELDS },
-        secrets, fetchImpl);
-    } else if (!result.token && result.status === 422) {
-      sessionId = crypto.randomUUID();
-      result = await cinefyLoginAttemptOnce(
-        loginPath,
-        { email, password, session: { id: sessionId }, ...CINEFY_PLATFORM_FIELDS },
-        secrets, fetchImpl);
-    } else if (!result.token && result.status === 400) {
-      sessionId = crypto.randomUUID();
-      result = await cinefyLoginAttemptOnce(
-        loginPath,
-        { username: email, password, session: sessionId, ...CINEFY_PLATFORM_FIELDS },
+        CINEFY_LOGIN_PATH,
+        { email, password, session: { id: sessionId, ...CINEFY_SESSION_FIELDS } },
         secrets, fetchImpl);
     }
     if (!result.token) throw new Error(`Cinefy login returned HTTP ${result.status}`);
