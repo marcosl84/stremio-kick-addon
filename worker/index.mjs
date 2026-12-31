@@ -3,7 +3,7 @@ const KICK_API_BASE = "https://kick.com/api/v2/channels";
 const CINEFY_API_BASE = "https://api.cinefy.gg";
 const CINEFY_WEB_BASE = "https://cinefy.gg";
 const CINEFY_VALIDATE_PATH =
-  "/v2/auth/@me?platform=web&platformLang=pt-BR&platformTimeZone=America%2FSao_Paulo";
+  "/v2/auth/@me?platform=web&platformLang=pt-BR&platformTimeZone=America%2FSao_Paulo&screenWidth=1440&screenHeight=1200";
 const CINEFY_CACHE_MS = 30_000;
 const CINEFY_SESSION_VALID_MS = 5 * 60_000;
 const CINEFY_LOGIN_COOLDOWN_MS = 5 * 60_000;
@@ -33,8 +33,12 @@ let cinefyLoginAttempt = { status: null, error: null, validation: null, endpoint
 let cinefyCatalogDebug = {
   subscriptions_count: null, subscription_keys: null, feed_creators_count: null,
   videos_by_author_counts: {}, fallback_videos_count: null, metas_count: null,
-  last_error_status: null, reason: null, at: null
+  last_error_status: null, reason: null, at: null,
+  user_keys: null, subs_metadata_keys: null
 };
+// Diagnóstico seguro da última validação GET /v2/auth/@me: status, NOMES de
+// campos da resposta (topo + 1 nível em data/user) e erro curto redigido.
+let cinefyMeAttempt = { status: null, response_keys: null, error: null, at: null };
 // Cache curto em memória do isolate; nunca guarda o token, só respostas públicas já normalizadas.
 const cinefyCache = new Map();
 const KICK_HEADERS = {
@@ -419,6 +423,48 @@ function safeValidationDetails(payload, secrets) {
   }
   return out.length ? out : null;
 }
+// Validação da sessão exatamente como no código antigo: GET @me com query
+// completa de plataforma, Authorization: Bearer + Cookie: token=<token>.
+// Em 401/403, uma variação só com Bearer (sem cookie) antes de invalidar.
+// Registra cinefyMeAttempt a cada chamada (só status/nomes de campos/erro).
+async function cinefyValidateOnce(authValue, fetchImpl, { bearerOnly = false } = {}) {
+  const auth = cinefyAuth(authValue);
+  const headers = cinefyHeaders(auth);
+  if (bearerOnly) delete headers.Cookie;
+  let response;
+  try {
+    response = await fetchImpl(`${CINEFY_API_BASE}${CINEFY_VALIDATE_PATH}`, { headers });
+  } catch (error) {
+    cinefyMeAttempt = { status: null, response_keys: null,
+      error: "falha de rede no @me", at: new Date().toISOString() };
+    throw error;
+  }
+  let payload = null;
+  try { payload = await response.clone().json(); } catch { /* sem JSON */ }
+  cinefyMeAttempt = {
+    status: response.status,
+    response_keys: loginResponseKeys(payload),
+    error: response.ok ? null
+      : (safeLoginError(payload, [auth.token, auth.cookieValue]) ||
+         `HTTP ${response.status}`),
+    at: new Date().toISOString()
+  };
+  if (!response.ok) {
+    const error = new Error(`Cinefy API returned HTTP ${response.status}`);
+    error.status = response.status;
+    throw error;
+  }
+  return payload;
+}
+async function cinefyValidate(authValue, fetchImpl) {
+  try {
+    return await cinefyValidateOnce(authValue, fetchImpl);
+  } catch (error) {
+    if (error.status !== 401 && error.status !== 403) throw error;
+    // Variação única: só Bearer, sem Cookie.
+    return cinefyValidateOnce(authValue, fetchImpl, { bearerOnly: true });
+  }
+}
 async function cinefyLoginAttemptOnce(path, body, secrets, fetchImpl) {
   const response = await fetchImpl(`${CINEFY_API_BASE}${path}`, {
     method: "POST",
@@ -517,7 +563,7 @@ async function ensureCinefySession(env, fetchImpl) {
       if (!cinefyHasAuth(candidate)) return { ...empty, valid: false };
     }
     try {
-      const me = await fetchCinefyJson(CINEFY_VALIDATE_PATH, candidate, fetchImpl);
+      const me = await cinefyValidate(candidate, fetchImpl);
       cinefySession = { ...candidate,
         sessionId: sameAuth(cinefyAuth(cinefySession), candidate)
           ? cinefySession.sessionId : "",
@@ -656,9 +702,16 @@ async function getSubscribedCreators(session, token, fetchImpl) {
     if (!seen.has(key)) { seen.add(key); creators.push(creator); }
   };
   try {
-    const me = session.me || await fetchCinefyJson(CINEFY_VALIDATE_PATH, token, fetchImpl);
+    const me = session.me || await cinefyValidate(token, fetchImpl);
     const user = me?.user || me?.data?.user || me?.data || me;
     const subs = asArray(user?.subsMetadata?.subscriptions || user?.subscriptions);
+    // Sem subscriptions: registra só NOMES de campos p/ achar onde vêm.
+    cinefyCatalogDebug.user_keys = user && typeof user === "object"
+      ? Object.keys(user).map(safeKeyName).filter(Boolean).slice(0, 40) : null;
+    cinefyCatalogDebug.subs_metadata_keys =
+      user?.subsMetadata && typeof user.subsMetadata === "object"
+        ? Object.keys(user.subsMetadata).map(safeKeyName).filter(Boolean).slice(0, 40)
+        : null;
     cinefyCatalogDebug.subscriptions_count = subs.length;
     cinefyCatalogDebug.subscription_keys = subs[0] && typeof subs[0] === "object"
       ? Object.keys(subs[0]).slice(0, 30) : null;
@@ -687,7 +740,8 @@ async function getCinefyCatalog(env, fetchImpl, search = "") {
     cinefyCatalogDebug = {
       subscriptions_count: null, subscription_keys: null, feed_creators_count: null,
       videos_by_author_counts: {}, fallback_videos_count: null, metas_count: 0,
-      last_error_status: null, reason: "no_session", at: new Date().toISOString()
+      last_error_status: null, reason: "no_session", at: new Date().toISOString(),
+      user_keys: null, subs_metadata_keys: null
     };
     return { metas: [] };
   }
@@ -699,7 +753,8 @@ async function getCinefyCatalog(env, fetchImpl, search = "") {
   cinefyCatalogDebug = {
     subscriptions_count: null, subscription_keys: null, feed_creators_count: null,
     videos_by_author_counts: {}, fallback_videos_count: null, metas_count: null,
-    last_error_status: null, reason: null, at: new Date().toISOString()
+    last_error_status: null, reason: null, at: new Date().toISOString(),
+    user_keys: null, subs_metadata_keys: null
   };
   const creators = await getSubscribedCreators(session, token, fetchImpl);
   const videos = [];
@@ -951,13 +1006,18 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
     const configured = cinefyConfigured(env);
     let sessionValid = null;
     if (configured) {
-      try { sessionValid = (await ensureCinefySession(env, fetchImpl)).valid; }
-      catch { sessionValid = null; }
+      try {
+        sessionValid = (await ensureCinefySession(env, fetchImpl)).valid;
+        // Monta o catálogo na mesma requisição p/ preencher catalog_debug
+        // sem depender de outro isolate ter atendido o catálogo antes.
+        if (sessionValid) { cinefyCache.clear(); await getCinefyCatalog(env, fetchImpl); }
+      } catch { sessionValid = null; }
     }
     return jsonResponse(
       { status: "ok", addon: "Stremio Kick Add-on",
         cinefy: { configured, session_valid: sessionValid,
           login_attempt: { ...cinefyLoginAttempt },
+          me_attempt: { ...cinefyMeAttempt },
           catalog_debug: { ...cinefyCatalogDebug,
             videos_by_author_counts: { ...cinefyCatalogDebug.videos_by_author_counts } } } },
       200, { "Cache-Control": "no-store" }
