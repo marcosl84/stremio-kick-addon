@@ -770,6 +770,58 @@ function creatorMeta(creator) {
   };
 }
 
+
+// --- Divisão por série a partir do título ---
+// Padrões: "Attack on Titan │ Episódios 29 a 31",
+// "ADEUS NARUTO! │ Naruto Shippuden │ Episódios 499 a 500",
+// "O ÚLTIMO EPISÓDIO │ Naruto │ Episódio 220".
+function seriesSlug(name) {
+  return String(name || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+function extractSeriesName(title) {
+  const segments = String(title || "").split(/[│|]/).map(x => x.trim()).filter(Boolean);
+  if (!segments.length) return "Outros";
+  const isEpisode = seg => /^(epis[oó]dios?|eps?\.?|cap[ií]tulos?|parte|temporada)\b/i.test(seg) ||
+    /\bepis[oó]dios?\s*\d/i.test(seg);
+  const candidates = segments.filter(seg => !isEpisode(seg));
+  if (!candidates.length) return "Outros";
+  if (candidates.length === 1) return cleanSeriesName(candidates[0]);
+  // Chamada costuma vir em caixa alta e/ou com "!": prefere o segmento
+  // em caixa mista (nome da série), o mais à direita entre eles.
+  const mixed = candidates.filter(seg => /[a-zà-ÿ]/.test(seg) && !seg.includes("!"));
+  const chosen = mixed.length ? mixed[mixed.length - 1] : candidates[candidates.length - 1];
+  return cleanSeriesName(chosen);
+}
+function cleanSeriesName(name) {
+  return String(name || "").replace(/\s+/g, " ").replace(/[!¡]+$/g, "").trim() || "Outros";
+}
+// Agrupa franquia: "Naruto Shippuden" entra em "Naruto" quando um nome
+// normalizado é prefixo do outro. Retorna Map slug -> {slug,name,count}.
+function groupSeries(videos) {
+  const bySlug = new Map();
+  for (const v of videos) {
+    const name = extractSeriesName(v.name);
+    const slug = seriesSlug(name) || "outros";
+    if (!bySlug.has(slug)) bySlug.set(slug, { slug, name, count: 0 });
+    bySlug.get(slug).count += 1;
+    v.seriesName = name; v.seriesSlug = slug;
+  }
+  // Funde slug mais longo no mais curto quando é prefixo com hífen.
+  const slugs = [...bySlug.keys()].sort((a, b) => a.length - b.length);
+  for (const slug of slugs) {
+    const parent = slugs.find(other => other !== slug && slug.startsWith(other + "-"));
+    if (parent && bySlug.has(slug)) {
+      bySlug.get(parent).count += bySlug.get(slug).count;
+      for (const v of videos) if (v.seriesSlug === slug) {
+        v.seriesSlug = parent; v.seriesName = bySlug.get(parent).name;
+      }
+      bySlug.delete(slug);
+    }
+  }
+  return [...bySlug.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+}
+
 function videoMeta(video) {
   return {
     id: `cinefy_video_${video.id}`,
@@ -780,7 +832,7 @@ function videoMeta(video) {
     background: video.background || video.poster || undefined,
     description: video.description,
     releaseInfo: video.releaseInfo || undefined,
-    genres: video.creatorName ? [video.creatorName, "Cinefy"] : ["Cinefy"]
+    genres: [video.seriesName, video.creatorName, "Cinefy"].filter(Boolean)
   };
 }
 
@@ -830,7 +882,7 @@ async function getSubscribedCreators(session, token, fetchImpl) {
   return creators;
 }
 
-async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0) {
+async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlugFilter = "") {
   const skipCount = Math.max(0, Math.floor(Number(skip) || 0));
   const session = await ensureCinefySession(env, fetchImpl);
   if (!cinefyHasAuth(session)) {
@@ -849,9 +901,9 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0) {
   const token = cinefyAuth(session);
   // Cache guarda a lista COMPLETA; o skip do Stremio (páginas de 100)
   // fatia na saída, sem remontar o catálogo a cada página.
-  const cacheKey = `vods:${search.toLowerCase()}`;
+  const cacheKey = "vods:all";
   const cached = cinefyCacheGet(cacheKey);
-  if (cached) return { metas: cached.metas.slice(skipCount) };
+  if (cached) return sliceCatalog(cached, search, skipCount, seriesSlugFilter);
 
   cinefyCatalogDebug = {
     subscriptions_count: null, subscription_keys: null, creator_keys: null,
@@ -1029,15 +1081,37 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0) {
   }
 
   videos.sort((a, b) => String(b.publishedAt).localeCompare(String(a.publishedAt)));
-  const query = search.trim().toLowerCase();
-  const filtered = query
-    ? videos.filter(v => v.name.toLowerCase().includes(query) ||
-        v.creatorName.toLowerCase().includes(query))
-    : videos;
-  cinefyCatalogDebug.metas_count = filtered.length;
+  const series = groupSeries(videos);
+  cinefyCatalogDebug.series = series.map(x => `${x.slug}:${x.count}`);
+  const entries = videos.map(v => ({ meta: videoMeta(v), seriesSlug: v.seriesSlug,
+    searchText: `${v.name} ${v.creatorName} ${v.seriesName}`.toLowerCase() }));
+  const full = cinefyCacheSet(cacheKey, { entries, series });
+  cinefyCatalogDebug.metas_count = entries.length;
   cinefyCatalogDebug.at = new Date().toISOString();
-  const full = cinefyCacheSet(cacheKey, { metas: filtered.map(videoMeta) });
-  return { metas: full.metas.slice(skipCount) };
+  return sliceCatalog(full, search, skipCount, seriesSlugFilter);
+}
+
+
+function sliceCatalog(catalog, search, skipCount, seriesSlugFilter) {
+  const query = String(search || "").trim().toLowerCase();
+  let entries = catalog.entries || [];
+  if (seriesSlugFilter) entries = entries.filter(e => e.seriesSlug === seriesSlugFilter);
+  if (query) entries = entries.filter(e => e.searchText.includes(query));
+  return { metas: entries.slice(skipCount).map(e => e.meta) };
+}
+// Séries p/ manifesto dinâmico: usa cache; se vazio, monta o catálogo
+// com teto de tempo p/ não travar a instalação do add-on.
+async function cinefySeriesForManifest(env, fetchImpl) {
+  const cached = cinefyCacheGet("vods:all");
+  if (cached?.series?.length) return cached.series;
+  if (!cinefyConfigured(env)) return [];
+  try {
+    await Promise.race([
+      getCinefyCatalog(env, fetchImpl),
+      new Promise(resolve => setTimeout(resolve, 8000))
+    ]);
+  } catch { /* manifesto sai só com cinefy_vods */ }
+  return cinefyCacheGet("vods:all")?.series || [];
 }
 
 async function getCinefyMeta(kind, id, env, fetchImpl) {
@@ -1143,6 +1217,34 @@ async function resolveCinefyPlayback(videoId, token, fetchImpl) {
   return fromWatch;
 }
 
+
+// Variantes da master playlist: [{height, bandwidth, uri, infLine}]
+function parseCinefyVariants(body) {
+  const lines = String(body || "").split(/\r?\n/);
+  const variants = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i].trim();
+    if (!line.startsWith("#EXT-X-STREAM-INF")) continue;
+    const res = line.match(/RESOLUTION=\d+x(\d+)/i);
+    const bw = line.match(/BANDWIDTH=(\d+)/i);
+    let uri = "";
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const next = lines[j].trim();
+      if (!next) continue;
+      if (!next.startsWith("#")) uri = next;
+      break;
+    }
+    if (uri) variants.push({ height: res ? Number(res[1]) : 0,
+      bandwidth: bw ? Number(bw[1]) : 0, uri, infLine: lines[i] });
+  }
+  return variants.sort((a, b) => b.height - a.height || b.bandwidth - a.bandwidth);
+}
+async function fetchPlaylistText(playbackUrl, token, fetchImpl) {
+  const response = await fetchImpl(playbackUrl, { headers: cinefyHeaders(token) });
+  if (!response.ok) return null;
+  return response.text();
+}
+
 async function getCinefyStreams(kind, id, env, fetchImpl, requestUrl = null) {
   const session = await ensureCinefySession(env, fetchImpl);
   if (!cinefyHasAuth(session)) return { streams: [] };
@@ -1155,12 +1257,30 @@ async function getCinefyStreams(kind, id, env, fetchImpl, requestUrl = null) {
   if (!playbackUrl) return { streams: [] };
   // Entrega via proxy do próprio Worker: resolve a URL assinada no servidor
   // (token do usuário nunca vai na URL pública) e reescreve a playlist.
-  const url = requestUrl
+  const proxyBase = requestUrl
     ? `${requestUrl.origin}/cinefy-proxy/${encodeURIComponent(videoId)}/playlist.m3u8`
-    : playbackUrl;
+    : null;
+  // Opções de qualidade conforme as variantes da master (ex.: 1080/720/480).
+  if (proxyBase) {
+    try {
+      const body = await fetchPlaylistText(playbackUrl, token, fetchImpl);
+      const variants = body ? parseCinefyVariants(body) : [];
+      const heights = [...new Set(variants.map(v => v.height).filter(Boolean))];
+      if (heights.length > 1) {
+        return { streams: heights.map(height => ({
+          url: `${proxyBase}?quality=${height}`,
+          name: "Cinefy",
+          title: `${height}p`,
+          behaviorHints: { bingeGroup: "cinefy" }
+        })) };
+      }
+    } catch (error) {
+      console.warn("Cinefy quality lookup failed:", error.message);
+    }
+  }
   return {
     streams: [{
-      url,
+      url: proxyBase || playbackUrl,
       name: "Cinefy",
       title: "Cinefy",
       behaviorHints: { bingeGroup: "cinefy" }
@@ -1170,7 +1290,7 @@ async function getCinefyStreams(kind, id, env, fetchImpl, requestUrl = null) {
 
 // Proxy HLS: busca a playlist assinada com a sessão e reescreve URIs
 // relativas/absolutas herdando a query assinada; segmentos vão direto ao CDN.
-async function cinefyProxyPlaylist(videoId, env, fetchImpl) {
+async function cinefyProxyPlaylist(videoId, env, fetchImpl, quality = 0) {
   const session = await ensureCinefySession(env, fetchImpl);
   if (!cinefyHasAuth(session)) return new Response("Not configured", { status: 404 });
   const playbackUrl = await resolveCinefyPlayback(videoId, cinefyAuth(session), fetchImpl);
@@ -1178,7 +1298,18 @@ async function cinefyProxyPlaylist(videoId, env, fetchImpl) {
   const response = await fetchImpl(playbackUrl, { headers: cinefyHeaders(cinefyAuth(session)) });
   if (!response.ok) return new Response("Upstream error", { status: 502 });
   const base = new URL(playbackUrl);
-  const body = (await response.text()).split(/\r?\n/).map(line => {
+  let playlistText = await response.text();
+  // quality=1080: master só com a variante daquela altura.
+  if (quality) {
+    const variants = parseCinefyVariants(playlistText);
+    const chosen = variants.find(v => v.height === quality);
+    if (chosen && variants.length > 1) {
+      const header = playlistText.split(/\r?\n/)
+        .filter(l => l.startsWith("#") && !l.startsWith("#EXT-X-STREAM-INF"));
+      playlistText = [...header, chosen.infLine, chosen.uri].join("\n");
+    }
+  }
+  const body = playlistText.split(/\r?\n/).map(line => {
     const trimmed = line.trim();
     if (!trimmed) return line;
     const rewrite = (uri) => {
@@ -1218,14 +1349,26 @@ async function fetchManifestWithCinefy(url, env, fetchImpl) {
   try {
     const manifest = await response.clone().json();
     manifest.types = Array.from(new Set([...(manifest.types || []), "live", "movie"]));
-    manifest.version = "1.5.0";
+    manifest.version = "1.6.0";
     manifest.idPrefixes = Array.from(
       new Set([...(manifest.idPrefixes || []), "cinefy_", "cinefy_video_"])
     );
+    const series = await cinefySeriesForManifest(env, fetchImpl);
+    const seriesCatalogs = series.slice(0, 12).map(item => ({
+      type: "movie",
+      id: `cinefy_serie_${item.slug}`,
+      name: `Cinefy - ${item.name}`,
+      extra: [
+        { name: "search", isRequired: false },
+        { name: "skip", isRequired: false }
+      ]
+    }));
     manifest.catalogs = [
       ...(manifest.catalogs || []).filter(catalog =>
-        catalog.id !== CINEFY_CATALOG.id && catalog.id !== "cinefy_live"),
-      CINEFY_CATALOG
+        catalog.id !== CINEFY_CATALOG.id && catalog.id !== "cinefy_live" &&
+        !String(catalog.id).startsWith("cinefy_serie_")),
+      CINEFY_CATALOG,
+      ...seriesCatalogs
     ];
     return jsonResponse(manifest, 200, { "Cache-Control": "no-store, max-age=0" });
   } catch {
@@ -1316,16 +1459,17 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
   // Catálogo Cinefy (VODs assinados): /catalog/movie/cinefy_vods.json;
   // rota antiga cinefy_live responde os mesmos VODs p/ instalações antigas.
   const cinefyCatalogMatch = url.pathname.match(
-    /^\/catalog\/(?:movie|live)\/cinefy_(?:vods|live)(?:\/([^/]+))?\.json$/i
+    /^\/catalog\/(?:movie|live)\/cinefy_(?:vods|live|serie_([a-z0-9-]+))(?:\/([^/]+))?\.json$/i
   );
   if (cinefyCatalogMatch) {
     // Extras do Stremio vêm no caminho: /skip=100.json,
     // /search=texto&skip=100.json (query string também aceita).
-    const extras = new URLSearchParams(cinefyCatalogMatch[1] || "");
+    const extras = new URLSearchParams(cinefyCatalogMatch[2] || "");
     const search = extras.get("search") || url.searchParams.get("search") || "";
     const skip = Number(extras.get("skip") ?? url.searchParams.get("skip")) || 0;
     try {
-      const body = await getCinefyCatalog(env, fetchImpl, search, skip);
+      const body = await getCinefyCatalog(env, fetchImpl, search, skip,
+        (cinefyCatalogMatch[1] || "").toLowerCase());
       return jsonResponse(body, 200, { "Cache-Control": "no-store, max-age=0" });
     } catch (error) {
       console.error("Cinefy catalog failed:", error.message);
@@ -1371,7 +1515,8 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
   const cinefyProxyMatch = url.pathname.match(/^\/cinefy-proxy\/([A-Za-z0-9_-]+)\/playlist\.m3u8$/i);
   if (cinefyProxyMatch) {
     try {
-      return await cinefyProxyPlaylist(cinefyProxyMatch[1], env, fetchImpl);
+      return await cinefyProxyPlaylist(cinefyProxyMatch[1], env, fetchImpl,
+        Number(url.searchParams.get("quality")) || 0);
     } catch (error) {
       console.error("Cinefy proxy failed:", error.message);
       return new Response("Proxy error", { status: 502 });
