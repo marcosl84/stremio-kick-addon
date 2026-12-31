@@ -798,6 +798,33 @@ function extractSeriesName(title) {
 function cleanSeriesName(name) {
   return String(name || "").replace(/\s+/g, " ").replace(/[!¡]+$/g, "").trim() || "Outros";
 }
+// Número do episódio a partir do título: "Episódios 29 a 31" -> 29,
+// "Episódio 220" -> 220, "Episódios 499 a 500" -> 499 (primeiro número).
+// Sem número reconhecível, retorna null.
+function extractEpisodeNumber(title) {
+  const text = String(title || "");
+  const patterns = [
+    /epis[oó]dios?\s*[:#]?\s*(\d{1,4})\b/i,
+    /\beps?\.?\s*[:#]?\s*(\d{1,4})\b/i,
+    /cap[ií]tulos?\s*[:#]?\s*(\d{1,4})\b/i,
+    /fillers?\s*[:#]?\s*(\d{1,4})\b/i
+  ];
+  for (const pattern of patterns) {
+    const match = text.match(pattern);
+    if (match) return Number(match[1]);
+  }
+  return null;
+}
+// Ordem dentro da sublista por série: episódio crescente (começa no 1);
+// sem número vai para o fim, mantendo a ordem por data (mais recente
+// primeiro, como no catálogo "Todos"). Empate de episódio idem.
+function compareEpisodeOrder(a, b) {
+  const ea = a.episode, eb = b.episode;
+  if (ea != null && eb != null && ea !== eb) return ea - eb;
+  if (ea != null && eb == null) return -1;
+  if (ea == null && eb != null) return 1;
+  return String(b.publishedAt || "").localeCompare(String(a.publishedAt || ""));
+}
 // Agrupa franquia POR CANAL: "Naruto Shippuden" entra em "Naruto" quando
 // um nome normalizado é prefixo do outro, sem misturar criadores.
 // Retorna [{slug,name,count,channelSlug,channelName}].
@@ -1118,6 +1145,7 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
   }
   const entries = videos.map(v => ({ meta: videoMeta(v), seriesSlug: v.seriesSlug,
     catalogSeriesSlug: v.catalogSeriesSlug,
+    episode: extractEpisodeNumber(v.name), publishedAt: v.publishedAt || "",
     creatorName: v.creatorName || "",
     creatorSlug: v.creatorSlug || seriesSlug(v.creatorName || "") || "canal",
     searchText: `${v.name} ${v.creatorName} ${v.seriesName}`.toLowerCase() }));
@@ -1150,6 +1178,12 @@ function sliceCatalog(catalog, search, skipCount, seriesSlugFilter, channelSlugF
     entries = entries.filter(e => e.catalogSeriesSlug === seriesSlugFilter);
   }
   if (query) entries = entries.filter(e => e.searchText.includes(query));
+  // Sublista por série: episódio 1 primeiro, crescente, para assistir em
+  // sequência (bingeGroup nos streams segue para o próximo). "Todos" e o
+  // catálogo geral mantêm mais recentes primeiro.
+  if (seriesSlugFilter || catalogKind === "serie" || catalogKind === "outros") {
+    entries = [...entries].sort(compareEpisodeOrder);
+  }
   return { metas: entries.slice(skipCount).map(e => e.meta) };
 }
 // Séries p/ manifesto dinâmico: usa cache; se vazio, monta o catálogo
