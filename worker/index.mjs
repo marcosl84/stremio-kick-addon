@@ -2122,6 +2122,99 @@ function groupSeries(videos) {
     a.channelName.localeCompare(b.channelName) || b.count - a.count ||
     a.name.localeCompare(b.name));
 }
+// --- Organização dinâmica de catálogos por canal ---
+// Canal de séries (Coringa) e canal de filmes/avulsos (gabepeixe)
+// pedem organizações diferentes, decididas pelos títulos:
+// - série de verdade (2+ vídeos agrupados, ou 1 vídeo com marcador
+//   de episódio/temporada) vira sublista própria;
+// - filler/especial relacionado a uma série do canal continua
+//   sublista de 1 vídeo (pedido do Luciano: "Fillers 101 a 106",
+//   "Rock Lee vs Gaara", "The Last Naruto: O Filme");
+// - filme solto ("- FILME", "FILME:", "O Filme") NÃO vira sublista:
+//   vai p/ o catálogo "Filmes" do canal;
+// - avulso que não é filme nem série vai p/ "Outros".
+// "Todos" continua primeiro e o manifesto tem teto de sublistas por
+// canal (séries maiores primeiro); rota de série fora do teto segue
+// respondendo, só não aparece no manifesto.
+const MAX_SERIES_CATALOGS_PER_CHANNEL = 20;
+function isFilmTitle(title) {
+  const t = String(title || "");
+  return /(?:^|[\s\-–—:│|(])filme(?:\s*[-–—:│|)]|\s*$)/i.test(t) ||
+    /\bo filme\b/i.test(t) || /\bfilme\s*:/i.test(t) ||
+    /\bfilme completo\b/i.test(t);
+}
+function hasEpisodeMarker(title) {
+  const t = String(title || "");
+  return extractEpisodeNumber(t) != null || extractSeasonNumber(t) != null ||
+    /\b(epis[oó]dios?|cap[ií]tulos?|temporada|season)\b/i.test(t) ||
+    /\bparte\s*\d/i.test(t);
+}
+// Classifica cada grupo (canal+série detectada) e marca cada vídeo
+// com catalogKind ("serie"|"filmes"|"outros") + catalogSlug.
+// catalogSeriesSlug só é o slug da série em sublista de verdade; em
+// Filmes/Outros é único por vídeo, p/ a fila/card de série não fundir
+// filmes avulsos num card só. Retorna só as sublistas de série.
+function organizeCatalogs(videos, seriesGroups) {
+  const groups = new Map();
+  for (const v of videos) {
+    const channelSlug = v.creatorSlug || seriesSlug(v.creatorName || "") || "canal";
+    const key = `${channelSlug}:${v.seriesSlug}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(v);
+  }
+  // Séries "reais" do canal (2+ vídeos, nem só filmes): servem de
+  // referência p/ reconhecer filler/especial/filme da franquia.
+  const realByChannel = new Map();
+  for (const [key, group] of groups) {
+    const [channelSlug, slug] = key.split(":");
+    if (group.length < 2 || slug === "outros" || slug === channelSlug) continue;
+    if (group.every(v => isFilmTitle(v.name))) continue;
+    if (!realByChannel.has(channelSlug)) realByChannel.set(channelSlug, []);
+    realByChannel.get(channelSlug).push(slug);
+  }
+  const tokenIn = (haystack, token) =>
+    (`-${haystack}-`).includes(`-${token}-`);
+  for (const [key, group] of groups) {
+    const [channelSlug, slug] = key.split(":");
+    const name = group[0].seriesName || "";
+    const allFilms = group.every(v => isFilmTitle(v.name));
+    const related = (realByChannel.get(channelSlug) || []).some(real => {
+      if (real === slug) return false;
+      // Franquia pelo 1º token também: só "Naruto Shippuden" no canal
+      // ainda reconhece "The Last Naruto: O Filme" (token >= 4 letras
+      // p/ não casar "one" de One Piece, "gta" etc.).
+      const head = real.split("-")[0];
+      return tokenIn(slug, real) || group.some(v => {
+        const titleSlug = seriesSlug(v.name);
+        return tokenIn(titleSlug, real) ||
+          (real.includes("-") && head.length >= 4 && tokenIn(titleSlug, head));
+      });
+    });
+    const specialKeep = /\bfillers?\b/i.test(`${name} ${group[0].name}`) ||
+      (related && /\b(especial|special|ova|vs\.?)\b/i.test(`${name} ${group[0].name}`));
+    let kind;
+    if (slug === "outros" || slug === channelSlug) kind = null; // por vídeo
+    else if (related && (allFilms || specialKeep)) kind = "serie";
+    else if (specialKeep) kind = "serie";
+    else if (allFilms) kind = "filmes";
+    else if (group.length >= 2) kind = "serie";
+    else if (group.some(v => hasEpisodeMarker(v.name))) kind = "serie";
+    else kind = "outros";
+    for (const v of group) {
+      const videoKind = kind || (isFilmTitle(v.name) ? "filmes" : "outros");
+      v.catalogKind = videoKind;
+      v.catalogSlug = videoKind === "serie" ? slug : videoKind;
+      v.catalogSeriesSlug = videoKind === "serie"
+        ? slug : `avulso-${seriesSlug(v.id) || "video"}`;
+      v.catalogSeriesName = videoKind === "serie" ? name
+        : videoKind === "filmes" ? "Filmes" : "Outros";
+    }
+  }
+  return seriesGroups.filter(item => {
+    const group = groups.get(`${item.channelSlug}:${item.slug}`) || [];
+    return group[0]?.catalogKind === "serie";
+  });
+}
 // Temporadas dentro de cada série agrupada (por canal):
 // - marcador explícito no título ("Temporada 2", "Parte 2", "T2",
 //   "S02E05") vira o número da temporada;
@@ -2504,17 +2597,16 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
   }
 
   videos.sort((a, b) => String(b.publishedAt).localeCompare(String(a.publishedAt)));
-  const series = groupSeries(videos);
+  const grouped = groupSeries(videos);
+  // Organização dinâmica: só série de verdade (e filler/especial da
+  // franquia) vira sublista; filme solto vai p/ "Filmes" e avulso
+  // p/ "Outros" — canal tipo gabepeixe não gera dezenas de sublistas
+  // de 1 vídeo no manifesto.
+  const series = organizeCatalogs(videos, grouped);
   cinefyCatalogDebug.series = series.map(x => `${x.channelSlug}/${x.slug}:${x.count}`);
-  // Toda série detectada ganha catálogo próprio, sem mínimo de vídeos:
-  // fillers e especiais (ex.: "Fillers 101 a 106", "Rock Lee vs Gaara")
-  // ficam visíveis como sublistas, sem agrupar em "Outros".
-  for (const v of videos) {
-    v.catalogSeriesSlug = v.seriesSlug;
-    v.catalogSeriesName = v.seriesName;
-  }
   const entries = videos.map(v => ({ meta: videoMeta(v), seriesSlug: v.seriesSlug,
-    catalogSeriesSlug: v.catalogSeriesSlug, seriesName: v.seriesName || "",
+    catalogSeriesSlug: v.catalogSeriesSlug, catalogKind: v.catalogKind,
+    catalogSlug: v.catalogSlug, seriesName: v.seriesName || "",
     videoId: v.id,
     episode: extractEpisodeNumber(v.name), season: v.season || 1,
     seasonLabel: v.seasonLabel || "", publishedAt: v.publishedAt || "",
@@ -2528,12 +2620,16 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
     if (!e.creatorName || channels.some(c => c.slug === e.creatorSlug)) continue;
     const channelSeries = series
       .filter(x => x.channelSlug === e.creatorSlug)
-      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
-    const otherCount = 0;
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
+      .slice(0, MAX_SERIES_CATALOGS_PER_CHANNEL);
+    const channelEntries = entries.filter(x => x.creatorSlug === e.creatorSlug);
+    const filmesCount = channelEntries.filter(x => x.catalogKind === "filmes").length;
+    const otherCount = channelEntries.filter(x => x.catalogKind === "outros").length;
     channels.push({ slug: e.creatorSlug, name: e.creatorName,
       type: `Cinefy - ${e.creatorName}`,
-      count: entries.filter(x => x.creatorSlug === e.creatorSlug).length,
-      series: channelSeries, otherCount, hasOther: otherCount > 0 });
+      count: channelEntries.length,
+      series: channelSeries, filmesCount, hasFilmes: filmesCount > 0,
+      otherCount, hasOther: otherCount > 0 });
   }
   const full = cinefyCacheSet(cacheKey, { entries, series, channels });
   cinefyCatalogDebug.metas_count = entries.length;
@@ -2546,16 +2642,24 @@ function sliceCatalog(catalog, search, skipCount, seriesSlugFilter, channelSlugF
   const query = String(search || "").trim().toLowerCase();
   let entries = catalog.entries || [];
   if (channelSlugFilter) entries = entries.filter(e => e.creatorSlug === channelSlugFilter);
-  if (catalogKind === "outros" || seriesSlugFilter === "outros") {
-    entries = entries.filter(e => e.catalogSeriesSlug === "outros");
+  if (catalogKind === "filmes" || catalogKind === "outros" ||
+      seriesSlugFilter === "filmes" || seriesSlugFilter === "outros") {
+    const kind = catalogKind === "filmes" || seriesSlugFilter === "filmes"
+      ? "filmes" : "outros";
+    entries = entries.filter(e => e.catalogKind === kind ||
+      // Cache antigo sem catalogKind: slug legado "outros".
+      (!e.catalogKind && kind === "outros" && e.catalogSeriesSlug === "outros"));
   } else if (seriesSlugFilter) {
-    entries = entries.filter(e => e.catalogSeriesSlug === seriesSlugFilter);
+    entries = entries.filter(e => e.catalogKind === "serie" &&
+      e.catalogSeriesSlug === seriesSlugFilter);
   }
   if (query) entries = entries.filter(e => e.searchText.includes(query));
   // Sublista por série: episódio 1 primeiro, crescente, para assistir em
-  // sequência (bingeGroup nos streams segue para o próximo). "Todos" e o
-  // catálogo geral mantêm mais recentes primeiro.
-  if (seriesSlugFilter || catalogKind === "serie" || catalogKind === "outros") {
+  // sequência (bingeGroup nos streams segue para o próximo). "Todos",
+  // "Filmes", "Outros" e o catálogo geral mantêm mais recentes primeiro.
+  if (catalogKind === "serie" ||
+      (seriesSlugFilter && seriesSlugFilter !== "filmes" &&
+       seriesSlugFilter !== "outros")) {
     entries = [...entries].sort(compareEpisodeOrder);
   }
   // Card de série com ID ESTÁVEL (não o ID de um episódio): no cliente
@@ -2582,8 +2686,12 @@ function cinefySeriesId(entry) {
   return `cinefy_serie_${entry.creatorSlug}_${entry.catalogSeriesSlug || entry.seriesSlug}`;
 }
 function seriesQueueFor(entry, entries) {
+  // Filme/avulso não tem fila: cada um é item solto, mesmo que vários
+  // compartilhem o catálogo "Filmes"/"Outros".
+  if (entry.catalogKind && entry.catalogKind !== "serie") return [entry];
   return entries
     .filter(e => e.creatorSlug === entry.creatorSlug &&
+      (!e.catalogKind || e.catalogKind === "serie") &&
       (e.catalogSeriesSlug || e.seriesSlug) ===
         (entry.catalogSeriesSlug || entry.seriesSlug))
     .sort(compareEpisodeOrder);
@@ -2966,7 +3074,7 @@ async function fetchManifestWithCinefy(url, env, fetchImpl) {
   const response = await fetchStaticAsset(url, env, fetchImpl);
   try {
     const manifest = await response.clone().json();
-    manifest.version = "1.11.0";
+    manifest.version = "1.12.0";
     manifest.idPrefixes = Array.from(
       new Set([...(manifest.idPrefixes || []), "cinefy_", "cinefy_video_",
         "cinefy_serie_"])
@@ -2977,20 +3085,28 @@ async function fetchManifestWithCinefy(url, env, fetchImpl) {
       { name: "skip", isRequired: false }
     ];
     // Tipo por canal assinado: "Cinefy - <canal>" na lista de Tipo.
-    // Dentro de cada type: "Todos" primeiro e todas as séries
-    // detectadas (sem mínimo; fillers/especiais incluídos).
+    // Dentro de cada type: "Todos" primeiro, sublistas só de série de
+    // verdade (teto por canal, maiores primeiro; fillers/especiais da
+    // franquia incluídos), depois "Filmes" e "Outros" quando houver.
     // Sem canal em cache, genérico.
     const cinefyCatalogs = [];
     for (const channel of channels) {
       cinefyCatalogs.push({ type: channel.type,
         id: `cinefy_${channel.slug}_todos`, name: "Todos", extra });
-      for (const item of (channel.series || [])) { // todas, sem teto
+      for (const item of (channel.series || [])
+          .slice(0, MAX_SERIES_CATALOGS_PER_CHANNEL)) {
         cinefyCatalogs.push({ type: channel.type,
           id: `cinefy_${channel.slug}_serie_${item.slug}`,
           name: item.name, extra });
       }
-      // Sem catálogo "Outros" de agrupamento: cada série detectada,
-      // inclusive de 1 vídeo, já entrou acima como catálogo próprio.
+      if (channel.hasFilmes) {
+        cinefyCatalogs.push({ type: channel.type,
+          id: `cinefy_${channel.slug}_filmes`, name: "Filmes", extra });
+      }
+      if (channel.hasOther) {
+        cinefyCatalogs.push({ type: channel.type,
+          id: `cinefy_${channel.slug}_outros`, name: "Outros", extra });
+      }
     }
     const baseTypes = (manifest.types || []).filter(t =>
       t !== "movie" && t !== "Cinefy" && t !== "series" &&
@@ -3050,7 +3166,8 @@ function isCinefyType(type) {
     /^Cinefy - .+/.test(type);
 }
 // Rotas novas: /catalog/Cinefy%20-%20Coringa/cinefy_coringa_todos.json,
-// .../cinefy_coringa_serie_naruto.json (toda série, sem mínimo).
+// .../cinefy_coringa_serie_naruto.json (série de verdade),
+// .../cinefy_gabepeixe_filmes.json e ..._outros.json (avulsos).
 // Antigas (type Cinefy/movie/live, cinefy_vods/live/canal_/serie_)
 // continuam p/ instalações em cache.
 function parseCinefyCatalogRoute(pathname) {
@@ -3066,11 +3183,14 @@ function parseCinefyCatalogRoute(pathname) {
   if ((m = id.match(/^cinefy_(.+)_todos$/))) {
     return { extras: match[3] || "", seriesSlug: "", channelSlug: m[1], kind: "todos" };
   }
-  if ((m = id.match(/^cinefy_(.+)_serie_(.+)$/))) {
-    return { extras: match[3] || "", seriesSlug: m[2], channelSlug: m[1], kind: "serie" };
+  if ((m = id.match(/^cinefy_(.+)_filmes$/))) {
+    return { extras: match[3] || "", seriesSlug: "filmes", channelSlug: m[1], kind: "filmes" };
   }
   if ((m = id.match(/^cinefy_(.+)_outros$/))) {
     return { extras: match[3] || "", seriesSlug: "outros", channelSlug: m[1], kind: "outros" };
+  }
+  if ((m = id.match(/^cinefy_(.+)_serie_(.+)$/))) {
+    return { extras: match[3] || "", seriesSlug: m[2], channelSlug: m[1], kind: "serie" };
   }
   if ((m = id.match(/^cinefy_serie_(.+)$/))) {
     return { extras: match[3] || "", seriesSlug: m[1], channelSlug: "", kind: "serie" };
