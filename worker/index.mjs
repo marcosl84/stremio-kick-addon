@@ -30,14 +30,28 @@ const CINEFY_MAX_LISTING_CALLS = 80;
 const CINEFY_SESSION_VALID_MS = 5 * 60_000;
 const CINEFY_LOGIN_COOLDOWN_MS = 5 * 60_000;
 const CINEFY_LOGIN_PATH = "/v2/auth/login";
-// Criadores extras além da lista de assinaturas: a assinatura GLOBAL
-// libera todos os criadores, mas eles não aparecem em
-// subsMetadata.subscriptions. Quem está aqui entra no catálogo como
-// canal assinado (Tipo "Cinefy - <nome>", Todos + sublistas por
-// série), desde que a conta tenha Global (hasGlobal ou assinatura
-// type GLOBAL). Sem Global, ou se a resolução falhar, degrada p/
-// vazio sem quebrar os canais assinados.
+// Canais além da lista de assinaturas: a assinatura GLOBAL libera
+// todos os criadores, mas eles não aparecem em
+// subsMetadata.subscriptions. A seleção é pelos criadores SEGUIDOS
+// na Cinefy (seguir é gratuito e separado de assinar): seguiu, entra
+// como canal (Tipo "Cinefy - <nome>", Todos + sublistas); deixou de
+// seguir, some na próxima montagem. Só com Global — sem Global,
+// seguidos não entram (só assinados, que é quem libera reprodução).
+// EXTRA_CREATORS é só fallback documentado: entra apenas se a
+// leitura de seguidos falhar/vier vazia, p/ o canal não sumir por
+// mudança de API.
 const EXTRA_CREATORS = ["gabepeixe"];
+// Endpoints de seguidos tentados em ordem com a sessão automática.
+// /v2/auth/@me/following existe (401 sem sessão, sondado 2026-12-31);
+// /v1/videos/following idem e serviria derivando criadores do
+// author dos vídeos recentes do feed "Seguindo". Formato exato da
+// resposta só a conta real confirma: o parser aceita criador direto,
+// {creator:{...}}, {following:{...}} ou vídeo com author, e o
+// /health registra endpoint/status/contagem/NOMES de campos.
+const CINEFY_FOLLOWING_PATHS = [
+  "/v2/auth/@me/following?perPage=40",
+  "/v1/videos/following?perPage=40"
+];
 // Criador extra já resolvido (slug -> creator normalizado), só memória
 // do isolate: evita repaginar /v1/creators/relevant a cada catálogo.
 const extraCreatorCache = new Map();
@@ -71,7 +85,8 @@ let cinefyCatalogDebug = {
   user_keys: null, subs_metadata_keys: null, creator_id_is_uuid: null,
   raw_counts: {}, payload_keys: null, video_keys: null,
   dropped_live_count: 0, dropped_normalize_count: 0, dropped_duplicate_count: 0,
-  creator_id_fields: null, extra_creators_count: null
+  creator_id_fields: null, extra_creators_count: null,
+  following_endpoint: null, following_status: null, following_count: null, following_keys: null
 };
 // Diagnóstico seguro da última validação GET /v2/auth/@me: status, NOMES de
 // campos da resposta (topo + 1 nível em data/user) e erro curto redigido.
@@ -2381,6 +2396,55 @@ async function resolveExtraCreator(slug, token, fetchImpl) {
   return null;
 }
 
+// Criadores seguidos na Cinefy (seleção do Global). Pagina o 1º
+// endpoint que responder com itens aproveitáveis (teto 5 páginas);
+// item pode ser criador, {creator}, {following} ou vídeo c/ author.
+// Retorna [] em qualquer falha — quem chama decide o fallback.
+async function getFollowedCreators(token, fetchImpl) {
+  for (const basePath of CINEFY_FOLLOWING_PATHS) {
+    const found = [];
+    const seen = new Set();
+    let status = null;
+    try {
+      for (let page = 1; page <= 5; page += 1) {
+        const payload = await fetchCinefyJson(
+          `${basePath}&page=${page}`, token, fetchImpl);
+        status = 200;
+        const items = asArray(payload);
+        if (!cinefyCatalogDebug.following_keys && items[0] &&
+            typeof items[0] === "object") {
+          cinefyCatalogDebug.following_keys =
+            Object.keys(items[0]).map(safeKeyName).filter(Boolean).slice(0, 30);
+        }
+        for (const item of items) {
+          const raw = (item?.creator && typeof item.creator === "object") ? item.creator
+            : (item?.following && typeof item.following === "object") ? item.following
+            : (item?.author && typeof item.author === "object") ? item.author
+            : item;
+          const creator = normalizeCreator(raw);
+          if (!creator) continue;
+          const key = (creator.id || creator.slug || creator.name).toLowerCase();
+          if (seen.has(key)) continue;
+          seen.add(key);
+          creator.name = creator.name.charAt(0).toUpperCase() + creator.name.slice(1);
+          found.push(creator);
+        }
+        const totalPages = Number(payload?.totalPage || payload?.totalPages || 0);
+        if (!items.length || items.length < 40 ||
+            (totalPages && page >= totalPages)) break;
+      }
+    } catch (error) {
+      status = error.status || null;
+      console.warn("Cinefy following failed:", basePath, error.message);
+    }
+    cinefyCatalogDebug.following_endpoint = basePath.split("?")[0];
+    cinefyCatalogDebug.following_status = status;
+    cinefyCatalogDebug.following_count = found.length;
+    if (found.length) return found;
+  }
+  return [];
+}
+
 async function getSubscribedCreators(session, token, fetchImpl) {
   const creators = [];
   const seen = new Set();
@@ -2415,20 +2479,27 @@ async function getSubscribedCreators(session, token, fetchImpl) {
     cinefyCatalogDebug.last_error_status = error.status || null;
     console.warn("Cinefy subscriptions failed:", error.message);
   }
-  // Criadores extras (Global): mesmo pipeline dos assinados. Dedupe
-  // por id/slug/nome no push; sem Global nem entram.
+  // Seguidos (Global): mesmo pipeline dos assinados, dedupe por
+  // id/slug/nome no push; sem Global nem entram. Se a leitura de
+  // seguidos falhar/vier vazia, EXTRA_CREATORS segura o canal
+  // (fallback documentado no topo do arquivo).
   if (hasGlobal) {
-    const extras = await Promise.all(
-      EXTRA_CREATORS.map(slug => resolveExtraCreator(slug, token, fetchImpl)));
+    let extras = await getFollowedCreators(token, fetchImpl);
+    if (!extras.length) {
+      extras = (await Promise.all(
+        EXTRA_CREATORS.map(slug => resolveExtraCreator(slug, token, fetchImpl))))
+        .filter(Boolean);
+    }
     let added = 0;
     for (const extra of extras) {
       const before = creators.length;
-      if (extra) push(extra);
+      push(extra);
       if (creators.length > before) added += 1;
     }
     cinefyCatalogDebug.extra_creators_count = added;
   } else {
     cinefyCatalogDebug.extra_creators_count = 0;
+    cinefyCatalogDebug.following_count = 0;
   }
   if (!creators.length) {
     try {
@@ -2472,7 +2543,8 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
       user_keys: null, subs_metadata_keys: null, creator_id_is_uuid: null,
       raw_counts: {}, payload_keys: null, video_keys: null,
       dropped_live_count: 0, dropped_normalize_count: 0, dropped_duplicate_count: 0,
-      creator_id_fields: null, extra_creators_count: null
+      creator_id_fields: null, extra_creators_count: null,
+  following_endpoint: null, following_status: null, following_count: null, following_keys: null
     };
     return { metas: [] };
   }
@@ -2488,7 +2560,8 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
     user_keys: null, subs_metadata_keys: null, creator_id_is_uuid: null,
     raw_counts: {}, payload_keys: null, video_keys: null,
     dropped_live_count: 0, dropped_normalize_count: 0, dropped_duplicate_count: 0,
-    creator_id_fields: null, extra_creators_count: null
+    creator_id_fields: null, extra_creators_count: null,
+  following_endpoint: null, following_status: null, following_count: null, following_keys: null
   };
   const creators = await getSubscribedCreators(session, token, fetchImpl);
   const videos = [];
