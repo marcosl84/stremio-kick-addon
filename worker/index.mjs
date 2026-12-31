@@ -35,7 +35,7 @@ let cinefyCatalogDebug = {
   feed_creators_count: null,
   videos_by_author_counts: {}, fallback_videos_count: null, metas_count: null,
   last_error_status: null, reason: null, at: null,
-  user_keys: null, subs_metadata_keys: null
+  user_keys: null, subs_metadata_keys: null, creator_id_is_uuid: null
 };
 // Diagnóstico seguro da última validação GET /v2/auth/@me: status, NOMES de
 // campos da resposta (topo + 1 nível em data/user) e erro curto redigido.
@@ -619,6 +619,33 @@ function imageUrl(value) {
   return "";
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function rawImageName(value) {
+  const raw = typeof value === "string" ? value : value?.url || value?.src || "";
+  return String(raw || "").trim();
+}
+// Thumbnail pode vir só como nome de arquivo (ex.: "<uuid>.png"): monta
+// https://cdn.cinefy.gg/videos/<videoId>/thumbnail/<arquivo>.
+function thumbnailUrl(value, videoId) {
+  const direct = imageUrl(value);
+  if (direct) return direct;
+  const raw = rawImageName(value);
+  if (raw && !raw.includes("/") && videoId) {
+    return `https://cdn.cinefy.gg/videos/${encodeURIComponent(videoId)}/thumbnail/${encodeURIComponent(raw)}`;
+  }
+  return "";
+}
+// Avatar de canal só como nome de arquivo: fallback de poster.
+function avatarUrl(value) {
+  const direct = imageUrl(value);
+  if (direct) return direct;
+  const raw = rawImageName(value);
+  if (raw && !raw.includes("/")) {
+    return `https://cdn.cinefy.gg/avatars/${encodeURIComponent(raw)}`;
+  }
+  return "";
+}
+
 function normalizeCreator(input) {
   if (!input || typeof input !== "object") return null;
   // subscription.creator é objeto aninhado: extrai id/slug/username/name/
@@ -641,7 +668,7 @@ function normalizeCreator(input) {
     slug,
     username,
     name,
-    poster: imageUrl(creator.avatar || creator.avatarUrl || creator.image ||
+    poster: avatarUrl(creator.avatar || creator.avatarUrl || creator.image ||
       creator.logo || input.avatar),
     background: imageUrl(creator.banner || creator.background || input.banner),
     description: text(creator.description || input.description, "Canal Cinefy")
@@ -664,7 +691,7 @@ function normalizeVideo(input, fallbackCreator = null) {
     id,
     live,
     name: text(video.title || media.title || video.name, creator?.name || "Cinefy"),
-    poster: imageUrl(video.thumbnail || video.thumb || video.poster || video.cover || media.poster || video.image) || creator?.poster || "",
+    poster: thumbnailUrl(video.thumbnail || video.thumb || video.poster || video.cover || media.poster || video.image, id) || creator?.poster || "",
     background: imageUrl(video.banner || video.background || media.backdrop) || creator?.background || "",
     description: text(video.description || media.overview, creator ? `Canal ${creator.name}` : "Vídeo Cinefy"),
     creatorName: creator?.name || "",
@@ -757,7 +784,7 @@ async function getCinefyCatalog(env, fetchImpl, search = "") {
       feed_creators_count: null,
       videos_by_author_counts: {}, fallback_videos_count: null, metas_count: 0,
       last_error_status: null, reason: "no_session", at: new Date().toISOString(),
-      user_keys: null, subs_metadata_keys: null
+      user_keys: null, subs_metadata_keys: null, creator_id_is_uuid: null
     };
     return { metas: [] };
   }
@@ -771,7 +798,7 @@ async function getCinefyCatalog(env, fetchImpl, search = "") {
       feed_creators_count: null,
     videos_by_author_counts: {}, fallback_videos_count: null, metas_count: null,
     last_error_status: null, reason: null, at: new Date().toISOString(),
-    user_keys: null, subs_metadata_keys: null
+    user_keys: null, subs_metadata_keys: null, creator_id_is_uuid: null
   };
   const creators = await getSubscribedCreators(session, token, fetchImpl);
   const videos = [];
@@ -787,7 +814,7 @@ async function getCinefyCatalog(env, fetchImpl, search = "") {
   // VODs de cada canal assinado. Código antigo: GET
   // /v1/videos?perPage=20&author=<id>&sortedOrder=desc&collapse=true,
   // chamando com id sem prefixo OU slug OU username OU name. Aqui tenta
-  // author= com slug, depois username, depois id — parando no primeiro
+  // author= com id (UUID), depois slug/username — parando no primeiro
   // que retornar vídeos. Se ainda zero, endpoints de canal (máx. 3).
   // Teto total de chamadas mantido; 401/403 interrompe tudo.
   let callsLeft = 36;
@@ -798,28 +825,43 @@ async function getCinefyCatalog(env, fetchImpl, search = "") {
   };
   const tryListing = async (label, path, creator) => {
     if (callsLeft <= 0 || authBlocked) return 0;
-    callsLeft -= 1;
-    try {
-      const payload = await fetchCinefyJson(path, token, fetchImpl);
-      const items = asArray(payload);
-      recordCount(label, items.length);
-      let added = 0;
-      for (const item of items) if (pushVideo(item, creator)) added += 1;
-      return items.length;
-    } catch (error) {
-      recordCount(label, 0);
-      cinefyCatalogDebug.last_error_status = error.status || null;
-      console.warn("Cinefy author videos failed:", error.message);
-      if (error.status === 401 || error.status === 403) authBlocked = true;
-      return 0;
+    // 1ª tentativa autenticada; se vier 0/erro, repete SEM headers de
+    // autenticação (a listagem /v1/videos é pública e o header pode
+    // quebrar a consulta). Só bloqueia em 401/403 se as duas falharem.
+    let lastStatus = null;
+    for (const [suffix, auth] of [["", token], [":public", ""]]) {
+      if (callsLeft <= 0) break;
+      callsLeft -= 1;
+      try {
+        const payload = await fetchCinefyJson(path, auth, fetchImpl);
+        const items = asArray(payload);
+        recordCount(label + suffix, items.length);
+        if (items.length) {
+          for (const item of items) pushVideo(item, creator);
+          return items.length;
+        }
+      } catch (error) {
+        recordCount(label + suffix, 0);
+        lastStatus = error.status || null;
+        cinefyCatalogDebug.last_error_status = lastStatus;
+        console.warn("Cinefy author videos failed:", error.message);
+      }
     }
+    if (lastStatus === 401 || lastStatus === 403) authBlocked = true;
+    return 0;
   };
+  // author= espera o UUID do criador (slug retorna vazio na API pública):
+  // tenta id primeiro, depois slug/username. Debug registra só se o id
+  // extraído tem formato UUID, sem expor o valor.
+  if (creators.length) {
+    cinefyCatalogDebug.creator_id_is_uuid = UUID_RE.test(String(creators[0].id || ""));
+  }
   for (const creator of creators) {
     if (callsLeft <= 0 || authBlocked) break;
     const identifiers = [
+      ["id", creator.id],
       ["slug", creator.slug],
-      ["username", creator.username],
-      ["id", creator.id]
+      ["username", creator.username]
     ].filter(([, value], index, all) =>
       value && all.findIndex(([, v]) => v === value) === index);
     let found = 0;
