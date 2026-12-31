@@ -11,6 +11,8 @@ const CINEFY_LOGIN_PATH = "/v2/auth/login";
 // Sessão obtida por login automático, só em memória do isolate (nunca em código/log).
 let cinefySession = { token: "", at: 0, validatedAt: 0, me: null };
 let cinefyLoginCooldownUntil = 0;
+// Diagnóstico seguro da última tentativa de login (sem email/senha/token).
+let cinefyLoginAttempt = { status: null, error: null, endpoint: null, at: null };
 // Cache curto em memória do isolate; nunca guarda o token, só respostas públicas já normalizadas.
 const cinefyCache = new Map();
 const KICK_HEADERS = {
@@ -253,22 +255,59 @@ function extractLoginToken(response, payload) {
   for (const c of candidates) if (typeof c === "string" && c.trim()) return c.trim().replace(/^Bearer\s+/i, "");
   return "";
 }
+function safeLoginError(payload, secrets) {
+  const raw = payload?.message || payload?.error?.message || payload?.error ||
+    payload?.data?.message || "";
+  let msg = typeof raw === "string" ? raw : "";
+  for (const s of secrets) if (s) msg = msg.split(s).join("[redacted]");
+  msg = msg.replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, "[redacted]").replace(/\s+/g, " ").trim();
+  return msg ? msg.slice(0, 200) : null;
+}
+async function cinefyLoginAttemptOnce(path, body, secrets, fetchImpl) {
+  const response = await fetchImpl(`${CINEFY_API_BASE}${path}`, {
+    method: "POST",
+    headers: { ...cinefyHeaders(), "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  });
+  let payload = null;
+  try { payload = await response.clone().json(); } catch { /* sessão pode vir só no cookie */ }
+  const token = response.ok ? extractLoginToken(response, payload) : "";
+  cinefyLoginAttempt = {
+    status: response.status,
+    error: token ? null : (safeLoginError(payload, secrets) ||
+      (response.ok ? "login ok sem token na resposta" : `HTTP ${response.status}`)),
+    endpoint: `POST ${path}`,
+    at: new Date().toISOString()
+  };
+  return { token, status: response.status };
+}
 async function cinefyLogin(env, fetchImpl) {
   const { email, password } = cinefyCredentials(env);
   if (!email || !password || Date.now() < cinefyLoginCooldownUntil) return "";
+  const secrets = [email, password];
   try {
-    const response = await fetchImpl(`${CINEFY_API_BASE}${CINEFY_LOGIN_PATH}`, {
-      method: "POST",
-      headers: { ...cinefyHeaders(), "Content-Type": "application/json" },
-      body: JSON.stringify({ email, password })
-    });
-    let payload = null;
-    try { payload = await response.clone().json(); } catch { /* sessão pode vir só no cookie */ }
-    const token = response.ok ? extractLoginToken(response, payload) : "";
-    if (!token) throw new Error(`Cinefy login returned HTTP ${response.status}`);
-    cinefySession = { token, at: Date.now(), validatedAt: 0, me: null };
-    return token;
+    let result = await cinefyLoginAttemptOnce(
+      CINEFY_LOGIN_PATH, { email, password }, secrets, fetchImpl);
+    // No máximo UMA variação, só em 400/404, baseada nas pistas do código
+    // antigo (probe-auth-attempts.js): 404 sugere rota v1; 400 sugere campo
+    // username em vez de email. Nunca em 401/403 (credencial), para não
+    // multiplicar tentativas contra a conta.
+    if (!result.token && result.status === 404) {
+      result = await cinefyLoginAttemptOnce(
+        "/v1/auth/login", { email, password }, secrets, fetchImpl);
+    } else if (!result.token && result.status === 400) {
+      result = await cinefyLoginAttemptOnce(
+        CINEFY_LOGIN_PATH, { username: email, password }, secrets, fetchImpl);
+    }
+    if (!result.token) throw new Error(`Cinefy login returned HTTP ${result.status}`);
+    cinefySession = { token: result.token, at: Date.now(), validatedAt: 0, me: null };
+    return result.token;
   } catch (error) {
+    if (!cinefyLoginAttempt.at ||
+        Date.now() - Date.parse(cinefyLoginAttempt.at) > 60_000) {
+      cinefyLoginAttempt = { status: null, error: "falha de rede no login",
+        endpoint: `POST ${CINEFY_LOGIN_PATH}`, at: new Date().toISOString() };
+    }
     cinefyLoginCooldownUntil = Date.now() + CINEFY_LOGIN_COOLDOWN_MS;
     console.warn("Cinefy automatic login failed:", error.message);
     return "";
@@ -652,7 +691,8 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
     }
     return jsonResponse(
       { status: "ok", addon: "Stremio Kick Add-on",
-        cinefy: { configured, session_valid: sessionValid } },
+        cinefy: { configured, session_valid: sessionValid,
+          login_attempt: { ...cinefyLoginAttempt } } },
       200, { "Cache-Control": "no-store" }
     );
   }
