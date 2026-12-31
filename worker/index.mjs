@@ -92,7 +92,7 @@ function cinefyCatalogosFixos(channelNames = []) {
     { name: "skip", isRequired: false }
   ];
   return [
-    { type: "Cinefy", id: "cinefy_canais", name: "Canais", extra },
+    { type: "Cinefy", id: "cinefy_canais", name: "Canais seguidos", extra },
     { type: "Cinefy", id: "cinefy_vods", name: "Todos", extra: extraGenero },
     { type: "Cinefy", id: "cinefy_series", name: "Séries", extra: extraGenero },
     { type: "Cinefy", id: "cinefy_filmes", name: "Filmes", extra: extraGenero },
@@ -170,11 +170,12 @@ function cinefyChannelMeta(channel, manifestUrl = "", entries = null) {
     posterShape: channel.background || !channel.poster ? "landscape" : "square",
     background: channel.background || channel.poster || undefined,
     description: [
+      `Canal seguido no Cinefy: ${channel.name}. Aqui dentro, Temporada 1 = séries do canal, 2 = filmes, 3 = outros. Para ver em listas, use Todos/Séries/Filmes/Outros com o filtro ${channel.name}.`,
+      channel.bio && channel.bio !== "Canal Cinefy" ? channel.bio : "",
       `${channel.count || 0} vídeos`,
       seriesNames.length ? `Séries: ${seriesNames.slice(0, 12).join(", ")}` : "",
       channel.hasFilmes ? `${channel.filmesCount} em Filmes` : "",
       channel.hasOther ? `${channel.otherCount} em Outros` : "",
-      "Temporada 1: séries · Temporada 2: filmes · Temporada 3: outros."
     ].filter(Boolean).join(" · "),
     genres: [channel.name, "Cinefy"],
     links,
@@ -2173,6 +2174,7 @@ function normalizeVideo(input, fallbackCreator = null) {
     description: text(video.description || media.overview, creator ? `Canal ${creator.name}` : "Vídeo Cinefy"),
     creatorName: creator?.name || "",
     creatorPoster: creator?.poster || fallbackCreator?.poster || "",
+    creatorBio: creator?.description || fallbackCreator?.description || "",
     creatorBackground: creator?.background || fallbackCreator?.background || "",
     creatorSlug: creator ? (seriesSlug(creator.slug || creator.username || creator.name) || "canal") : "",
     creatorType: creator?.name ? `Cinefy - ${creator.name}` : "Cinefy",
@@ -3248,6 +3250,7 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
     seasonLabel: v.seasonLabel || "", publishedAt: v.publishedAt || "",
     creatorName: v.creatorName || "",
     creatorPoster: v.creatorPoster || "",
+    creatorBio: v.creatorBio || "",
     creatorBackground: v.creatorBackground || "",
     creatorSlug: v.creatorSlug || seriesSlug(v.creatorName || "") || "canal",
     searchText: `${v.name} ${v.creatorName} ${v.seriesName}`.toLowerCase() }));
@@ -3264,6 +3267,7 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
     channels.push({ slug: e.creatorSlug, name: e.creatorName,
       type: `Cinefy - ${e.creatorName}`,
       poster: e.creatorPoster || "", background: e.creatorBackground || "",
+      bio: e.creatorBio || "",
       count: channelEntries.length,
       series: channelSeries, filmesCount, hasFilmes: filmesCount > 0,
       otherCount, hasOther: otherCount > 0 });
@@ -3765,7 +3769,7 @@ async function fetchManifestWithCinefy(url, env, fetchImpl, ctx = null) {
   const response = await fetchStaticAsset(url, env, fetchImpl);
   try {
     const manifest = await response.clone().json();
-    manifest.version = "1.14.3";
+    manifest.version = "1.14.4";
     manifest.idPrefixes = Array.from(
       new Set([...(manifest.idPrefixes || []), "cinefy_", "cinefy_video_",
         "cinefy_serie_", "cinefy_canal_"])
