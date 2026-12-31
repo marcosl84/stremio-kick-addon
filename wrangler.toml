@@ -2,6 +2,7 @@ name = "stremio-kick-addon"
 main = "worker/index.mjs"
 compatibility_date = "2026-11-27"
 workers_dev = true
+keep_vars = true
 
 [vars]
 GITHUB_PAGES_BASE = "https://marcosl84.github.io/stremio-kick-addon"
