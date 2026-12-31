@@ -4,14 +4,28 @@ const CINEFY_API_BASE = "https://api.cinefy.gg";
 const CINEFY_WEB_BASE = "https://cinefy.gg";
 const CINEFY_VALIDATE_PATH =
   "/v2/auth/@me?platform=web&platformLang=pt-BR&platformTimeZone=America%2FSao_Paulo&screenWidth=1440&screenHeight=1200";
-const CINEFY_CACHE_MS = 30_000;
+// Cache do catálogo montado: fresco por 10min; vencido, continua
+// servindo (stale-while-revalidate) enquanto um rebuild roda em
+// background — montar leva ~15s com vários criadores e o manifesto
+// NÃO pode esperar isso nem cair no fallback genérico.
+const CINEFY_CACHE_MS = 10 * 60_000;
+// Cap do manifesto só p/ a 1ª montagem (sem cache nenhum): com a
+// listagem paralelizada ela cai p/ poucos segundos; se estourar, o
+// rebuild segue em background (waitUntil) e o próximo manifesto já
+// sai com os Tipos por canal.
+const CINEFY_MANIFEST_BUILD_CAP_MS = 20_000;
+// Intervalo mínimo entre rebuilds em background (falha não martela a API).
+const CINEFY_REBUILD_MIN_INTERVAL_MS = 60_000;
+// Concorrência máxima de chamadas de listagem (criadores e páginas em
+// paralelo, sem estourar limite da API).
+const CINEFY_LISTING_CONCURRENCY = 6;
 // VODs por autor SEM collapse (collapse=true agrupa: 4 itens; sem ele são
 // todos, ex.: total 193 em 7 páginas de 30). Pagina até cobrir o total,
 // com teto de 10 páginas (300 vídeos) por criador.
 const CINEFY_VIDEOS_PER_PAGE = 30;
 const CINEFY_MAX_PAGES_PER_CREATOR = 10;
 // Teto global de chamadas de listagem por montagem do catálogo: acomoda a
-// paginação de alguns criadores sem explodir (cache de 30s ajuda no resto).
+// paginação de alguns criadores sem explodir (cache SWR ajuda no resto).
 const CINEFY_MAX_LISTING_CALLS = 80;
 const CINEFY_SESSION_VALID_MS = 5 * 60_000;
 const CINEFY_LOGIN_COOLDOWN_MS = 5 * 60_000;
@@ -611,10 +625,47 @@ async function ensureCinefySession(env, fetchImpl) {
   return { ...empty, valid: false };
 }
 
+// Retorna o valor mesmo vencido (stale): quem decide frescor é
+// cinefyCacheFresh. Meta/manifesto com cache vencido é muito melhor
+// que 404/fallback genérico enquanto o rebuild roda.
 function cinefyCacheGet(key) {
+  return cinefyCache.get(key)?.value ?? null;
+}
+function cinefyCacheFresh(key) {
   const hit = cinefyCache.get(key);
-  if (!hit || Date.now() - hit.at > CINEFY_CACHE_MS) return null;
-  return hit.value;
+  return !!hit && Date.now() - hit.at <= CINEFY_CACHE_MS;
+}
+// Rebuild em background deduplicado: uma montagem por vez no isolate,
+// registrada no ctx.waitUntil quando disponível p/ não morrer com a
+// resposta. Sem ctx (testes), a promise segue solta.
+let cinefyCatalogRebuild = null;
+let cinefyCatalogRebuildAt = 0;
+function refreshCinefyCatalog(env, fetchImpl, ctx, { force = false } = {}) {
+  if (!cinefyCatalogRebuild) {
+    if (!force && Date.now() - cinefyCatalogRebuildAt < CINEFY_REBUILD_MIN_INTERVAL_MS) {
+      return Promise.resolve(null);
+    }
+    cinefyCatalogRebuildAt = Date.now();
+    cinefyCatalogRebuild = getCinefyCatalog(env, fetchImpl, "", 0, "", "", "", "", null, true)
+      .catch(() => null)
+      .finally(() => { cinefyCatalogRebuild = null; });
+  }
+  if (ctx?.waitUntil) {
+    try { ctx.waitUntil(cinefyCatalogRebuild); } catch { /* ctx inválido */ }
+  }
+  return cinefyCatalogRebuild;
+}
+// Pool de concorrência p/ listagem paralela.
+async function mapLimit(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await fn(items[i], i);
+    }
+  }));
+  return results;
 }
 
 function cinefyCacheSet(key, value) {
@@ -2367,10 +2418,11 @@ async function getSubscribedCreators(session, token, fetchImpl) {
   // Criadores extras (Global): mesmo pipeline dos assinados. Dedupe
   // por id/slug/nome no push; sem Global nem entram.
   if (hasGlobal) {
+    const extras = await Promise.all(
+      EXTRA_CREATORS.map(slug => resolveExtraCreator(slug, token, fetchImpl)));
     let added = 0;
-    for (const slug of EXTRA_CREATORS) {
+    for (const extra of extras) {
       const before = creators.length;
-      const extra = await resolveExtraCreator(slug, token, fetchImpl);
       if (extra) push(extra);
       if (creators.length > before) added += 1;
     }
@@ -2392,8 +2444,24 @@ async function getSubscribedCreators(session, token, fetchImpl) {
   return creators;
 }
 
-async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlugFilter = "", channelSlugFilter = "", catalogKind = "", origin = "") {
+async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlugFilter = "", channelSlugFilter = "", catalogKind = "", origin = "", ctx = null, forceRebuild = false) {
   const skipCount = Math.max(0, Math.floor(Number(skip) || 0));
+  // SWR: cache montado (fresco ou vencido) responde na hora; vencido
+  // dispara rebuild em background. Só monta síncrono sem cache nenhum
+  // (ou no rebuild forçado). Montagem concorrente é compartilhada.
+  const cacheKey = "vods:all";
+  if (!forceRebuild) {
+    const cached = cinefyCacheGet(cacheKey);
+    if (cached) {
+      if (!cinefyCacheFresh(cacheKey)) refreshCinefyCatalog(env, fetchImpl, ctx);
+      return sliceCatalog(cached, search, skipCount, seriesSlugFilter, channelSlugFilter, catalogKind, origin);
+    }
+    if (cinefyCatalogRebuild) {
+      await cinefyCatalogRebuild;
+      const built = cinefyCacheGet(cacheKey);
+      if (built) return sliceCatalog(built, search, skipCount, seriesSlugFilter, channelSlugFilter, catalogKind, origin);
+    }
+  }
   const session = await ensureCinefySession(env, fetchImpl);
   if (!cinefyHasAuth(session)) {
     cinefyCatalogDebug = {
@@ -2411,9 +2479,6 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
   const token = cinefyAuth(session);
   // Cache guarda a lista COMPLETA; o skip do Stremio (páginas de 100)
   // fatia na saída, sem remontar o catálogo a cada página.
-  const cacheKey = "vods:all";
-  const cached = cinefyCacheGet(cacheKey);
-  if (cached) return sliceCatalog(cached, search, skipCount, seriesSlugFilter, channelSlugFilter, catalogKind, origin);
 
   cinefyCatalogDebug = {
     subscriptions_count: null, subscription_keys: null, creator_keys: null,
@@ -2452,6 +2517,17 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
   // de canal (máx. 3), também paginados. 401/403 nas duas vias interrompe.
   let callsLeft = CINEFY_MAX_LISTING_CALLS;
   let authBlocked = false;
+  // Semáforo global da montagem: criadores/páginas em paralelo sem
+  // passar de CINEFY_LISTING_CONCURRENCY chamadas simultâneas.
+  let listingInFlight = 0;
+  const listingWaiters = [];
+  const acquireListing = () => listingInFlight < CINEFY_LISTING_CONCURRENCY
+    ? (listingInFlight++, Promise.resolve())
+    : new Promise(resolve => listingWaiters.push(resolve));
+  const releaseListing = () => {
+    const nextWaiter = listingWaiters.shift();
+    if (nextWaiter) nextWaiter(); else listingInFlight--;
+  };
   const recordCount = (label, count) => {
     cinefyCatalogDebug.videos_by_author_counts[label] =
       (cinefyCatalogDebug.videos_by_author_counts[label] || 0) + count;
@@ -2468,6 +2544,7 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
     for (const [suffix, auth] of attempts) {
       if (callsLeft <= 0) break;
       callsLeft -= 1;
+      await acquireListing();
       try {
         const payload = await fetchCinefyJson(path, auth, fetchImpl);
         const items = asArray(payload);
@@ -2495,6 +2572,8 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
         lastStatus = error.status || null;
         cinefyCatalogDebug.last_error_status = lastStatus;
         console.warn("Cinefy author videos failed:", error.message);
+      } finally {
+        releaseListing();
       }
     }
     if (lastStatus === 401 || lastStatus === 403) authBlocked = true;
@@ -2506,20 +2585,38 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
   const tryListing = async (label, basePath, creator) => {
     if (callsLeft <= 0 || authBlocked) return 0;
     const separator = basePath.includes("?") ? "&" : "?";
-    let pushedTotal = 0;
-    let rawTotal = 0;
-    let workingAuth;
-    for (let page = 1; page <= CINEFY_MAX_PAGES_PER_CREATOR; page += 1) {
+    const first = await fetchListingPage(
+      label, `${basePath}${separator}page=1`, creator, undefined);
+    if (!first) return 0;
+    let pushedTotal = first.pushed;
+    // Só para de tentar outros identificadores se algo entrou de fato;
+    // brutos todos descartados na 1ª página não encerram a busca.
+    if (!pushedTotal) return 0;
+    if (first.items < CINEFY_VIDEOS_PER_PAGE) return pushedTotal;
+    // Total/páginas conhecidos: páginas restantes em PARALELO (era o
+    // gargalo: 7-10 páginas sequenciais por criador). Sem metadado,
+    // segue sequencial até página incompleta/vazia.
+    const knownPages = first.pages !== null ? first.pages
+      : first.total !== null ? Math.ceil(first.total / CINEFY_VIDEOS_PER_PAGE)
+      : null;
+    if (knownPages !== null) {
+      const lastPage = Math.min(CINEFY_MAX_PAGES_PER_CREATOR, knownPages);
+      const rest = [];
+      for (let page = 2; page <= lastPage; page += 1) rest.push(page);
+      const results = await mapLimit(rest, CINEFY_LISTING_CONCURRENCY, page =>
+        (callsLeft <= 0 || authBlocked) ? null
+          : fetchListingPage(label, `${basePath}${separator}page=${page}`, creator, first.auth));
+      for (const result of results) if (result) pushedTotal += result.pushed;
+      return pushedTotal;
+    }
+    let rawTotal = first.items;
+    for (let page = 2; page <= CINEFY_MAX_PAGES_PER_CREATOR; page += 1) {
       if (callsLeft <= 0 || authBlocked) break;
       const result = await fetchListingPage(
-        label, `${basePath}${separator}page=${page}`, creator, workingAuth);
+        label, `${basePath}${separator}page=${page}`, creator, first.auth);
       if (!result) break;
-      workingAuth = result.auth;
       pushedTotal += result.pushed;
       rawTotal += result.items;
-      // Só para de tentar outros identificadores se algo entrou de fato;
-      // brutos todos descartados na 1ª página não encerram a busca.
-      if (page === 1 && !pushedTotal) break;
       if (result.items < CINEFY_VIDEOS_PER_PAGE) break;
       if (result.total !== null && rawTotal >= result.total) break;
       if (result.pages !== null && page >= result.pages) break;
@@ -2536,8 +2633,10 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
     cinefyCatalogDebug.creator_id_fields = (creators[0].altIds || [])
       .map(a => `${a.field}:${UUID_RE.test(a.value) ? "uuid" : "other"}`);
   }
-  for (const creator of creators) {
-    if (callsLeft <= 0 || authBlocked) break;
+  // Criadores em paralelo (semáforo limita o total de chamadas);
+  // identificadores/fallback de cada um seguem sequenciais.
+  await Promise.all(creators.map(async creator => {
+    if (callsLeft <= 0 || authBlocked) return;
     const identifiers = [
       ...(creator.altIds || []).map(a => [a.field, a.value]),
       ["slug", creator.slug],
@@ -2566,7 +2665,7 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
         }
       }
     }
-  }
+  }));
 
   // Fallback: se nenhum VOD veio por autor, filtra vídeos recentes pelos assinados.
   if (!videos.length && creators.length) {
@@ -2731,20 +2830,27 @@ function seriesPreviewMeta(entry, queue, origin = "") {
     // série, temporadas selecionáveis antes dos episódios.
   };
 }
-// Séries p/ manifesto dinâmico: usa cache; se vazio, monta o catálogo
-// com teto de tempo p/ não travar a instalação do add-on.
-async function cinefySeriesForManifest(env, fetchImpl) {
+// Séries p/ manifesto dinâmico (SWR): cache montado — fresco OU
+// vencido — responde na hora com os Tipos por canal; vencido dispara
+// rebuild em background. Só monta síncrono se NUNCA montou, com cap
+// generoso e rebuild seguindo em background se estourar (o próximo
+// manifesto já sai completo). Era o bug: cache de 30s + cap de 8s +
+// montagem de ~15s = manifesto caía no genérico e escondia os Tipos.
+async function cinefySeriesForManifest(env, fetchImpl, ctx = null) {
   const cached = cinefyCacheGet("vods:all");
-  if (cached?.series?.length || cached?.channels?.length) {
+  if (cached) {
+    // Mesmo vazio (conta sem canais): não remontar síncrono a cada
+    // manifesto; vencido, rebuild em background.
+    if (!cinefyCacheFresh("vods:all")) refreshCinefyCatalog(env, fetchImpl, ctx);
     return { series: cached.series || [], channels: cached.channels || [] };
   }
   if (!cinefyConfigured(env)) return { series: [], channels: [] };
   try {
     await Promise.race([
-      getCinefyCatalog(env, fetchImpl),
-      new Promise(resolve => setTimeout(resolve, 8000))
+      refreshCinefyCatalog(env, fetchImpl, ctx, { force: true }),
+      new Promise(resolve => setTimeout(resolve, CINEFY_MANIFEST_BUILD_CAP_MS))
     ]);
-  } catch { /* manifesto sai só com cinefy_vods */ }
+  } catch { /* manifesto sai só com cinefy_vods desta vez */ }
   const fresh = cinefyCacheGet("vods:all");
   return { series: fresh?.series || [], channels: fresh?.channels || [] };
 }
@@ -3070,7 +3176,7 @@ const CINEFY_CATALOG = {
   ]
 };
 
-async function fetchManifestWithCinefy(url, env, fetchImpl) {
+async function fetchManifestWithCinefy(url, env, fetchImpl, ctx = null) {
   const response = await fetchStaticAsset(url, env, fetchImpl);
   try {
     const manifest = await response.clone().json();
@@ -3079,7 +3185,7 @@ async function fetchManifestWithCinefy(url, env, fetchImpl) {
       new Set([...(manifest.idPrefixes || []), "cinefy_", "cinefy_video_",
         "cinefy_serie_"])
     );
-    const { series, channels } = await cinefySeriesForManifest(env, fetchImpl);
+    const { series, channels } = await cinefySeriesForManifest(env, fetchImpl, ctx);
     const extra = [
       { name: "search", isRequired: false },
       { name: "skip", isRequired: false }
@@ -3214,7 +3320,7 @@ function parseCinefyItemRoute(pathname, resource) {
   return { type, kind, id: match[3] };
 }
 
-export async function handleRequest(request, env = {}, fetchImpl = fetch) {
+export async function handleRequest(request, env = {}, fetchImpl = fetch, ctx = null) {
   const url = new URL(request.url);
 
   if (request.method === "OPTIONS") {
@@ -3269,7 +3375,7 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
 
   if (url.pathname === "/manifest.json") {
     try {
-      return await fetchManifestWithCinefy(url, env, fetchImpl);
+      return await fetchManifestWithCinefy(url, env, fetchImpl, ctx);
     } catch (error) {
       console.error("Static manifest request failed:", error.message);
       return jsonResponse({ error: "Addon catalog is temporarily unavailable" }, 502, {
@@ -3289,7 +3395,7 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
       const body = await getCinefyCatalog(env, fetchImpl, search, skip,
         cinefyCatalogRoute.seriesSlug.toLowerCase(),
         cinefyCatalogRoute.channelSlug.toLowerCase(),
-        cinefyCatalogRoute.kind, url.origin);
+        cinefyCatalogRoute.kind, url.origin, ctx);
       return jsonResponse(body, 200, { "Cache-Control": "no-store, max-age=0" });
     } catch (error) {
       console.error("Cinefy catalog failed:", error.message);
@@ -3373,7 +3479,7 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
 }
 
 export default {
-  fetch(request, env) {
-    return handleRequest(request, env);
+  fetch(request, env, ctx) {
+    return handleRequest(request, env, fetch, ctx);
   }
 };
