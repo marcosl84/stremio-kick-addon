@@ -113,7 +113,46 @@ function cinefyGenreMatch(genre, creatorName, creatorSlug, seriesName = "") {
 // Card/meta de um canal (catálogo "Canais"): os links de descoberta
 // abrem Todos/Séries/Filmes/Outros já filtrados por este canal — é
 // o caminho dinâmico p/ canal seguido depois da instalação.
-function cinefyChannelMeta(channel, manifestUrl = "") {
+// Conteúdo do canal dentro do próprio card (meta.videos): temporada
+// 1 = séries (um item por série, abre a tela da série), 2 = filmes,
+// 3 = outros. Sem isso o card do canal abre vazio no app — os links
+// de descoberta nem sempre aparecem/clicam no cliente.
+function cinefyChannelVideos(channel, entries) {
+  const mine = (entries || []).filter(e => e.creatorSlug === channel.slug);
+  const videos = [];
+  const seenSeries = new Set();
+  let ep = 0;
+  for (const e of mine) {
+    if (e.catalogKind !== "serie") continue;
+    const key = e.catalogSeriesSlug || e.seriesSlug;
+    if (seenSeries.has(key)) continue;
+    seenSeries.add(key);
+    const queue = seriesQueueFor(e, entries);
+    const preview = queue.length >= 2 ? seriesPreviewMeta(e, queue) : e.meta;
+    videos.push({ id: preview.id, title: `Série · ${preview.name}`,
+      season: 1, episode: ++ep,
+      thumbnail: preview.poster || preview.background || undefined,
+      overview: preview.description || undefined });
+  }
+  ep = 0;
+  for (const e of mine) {
+    if (e.catalogKind !== "filmes") continue;
+    videos.push({ id: e.meta.id, title: e.meta.name, season: 2,
+      episode: ++ep, released: e.publishedAt || undefined,
+      thumbnail: e.meta.poster || undefined,
+      overview: e.meta.description || undefined });
+  }
+  ep = 0;
+  for (const e of mine) {
+    if (e.catalogKind === "serie" || e.catalogKind === "filmes") continue;
+    videos.push({ id: e.meta.id, title: e.meta.name, season: 3,
+      episode: ++ep, released: e.publishedAt || undefined,
+      thumbnail: e.meta.poster || undefined,
+      overview: e.meta.description || undefined });
+  }
+  return videos;
+}
+function cinefyChannelMeta(channel, manifestUrl = "", entries = null) {
   const links = manifestUrl ? [
     ["Todos", "cinefy_vods"], ["Séries", "cinefy_series"],
     ["Filmes", "cinefy_filmes"], ["Outros", "cinefy_outros"]
@@ -132,10 +171,11 @@ function cinefyChannelMeta(channel, manifestUrl = "") {
       seriesNames.length ? `Séries: ${seriesNames.slice(0, 12).join(", ")}` : "",
       channel.hasFilmes ? `${channel.filmesCount} em Filmes` : "",
       channel.hasOther ? `${channel.otherCount} em Outros` : "",
-      "Use os links abaixo (ou o filtro de gênero em Todos/Séries/Filmes/Outros) para ver só este canal, organizado por série."
+      "Temporada 1: séries · Temporada 2: filmes · Temporada 3: outros."
     ].filter(Boolean).join(" · "),
     genres: [channel.name, "Cinefy"],
-    links
+    links,
+    videos: entries ? cinefyChannelVideos(channel, entries) : undefined
   };
 }
 // Criador extra já resolvido (slug -> creator normalizado), só memória
@@ -3242,7 +3282,7 @@ function sliceCatalog(catalog, search, skipCount, seriesSlugFilter, channelSlugF
     if (query) channels = channels.filter(c =>
       c.name.toLowerCase().includes(query) || c.slug.includes(query));
     return { metas: channels
-      .map(c => cinefyChannelMeta(c, manifestUrl))
+      .map(c => cinefyChannelMeta(c, manifestUrl, catalog.entries || []))
       .slice(skipCount, skipCount + 100) };
   }
   let entries = catalog.entries || [];
@@ -3449,7 +3489,8 @@ async function getCinefyMeta(kind, id, env, fetchImpl, requestedType = "", origi
     const channel = (cached?.channels || [])
       .find(c => c.slug === String(id).slice("canal_".length));
     return channel
-      ? cinefyChannelMeta(channel, origin ? `${origin}/manifest.json` : "")
+      ? cinefyChannelMeta(channel, origin ? `${origin}/manifest.json` : "",
+          cached?.entries || [])
       : null;
   }
   const dynamicType = /^Cinefy - .+/.test(requestedType) ? requestedType : "";
@@ -3721,7 +3762,7 @@ async function fetchManifestWithCinefy(url, env, fetchImpl, ctx = null) {
   const response = await fetchStaticAsset(url, env, fetchImpl);
   try {
     const manifest = await response.clone().json();
-    manifest.version = "1.14.1";
+    manifest.version = "1.14.2";
     manifest.idPrefixes = Array.from(
       new Set([...(manifest.idPrefixes || []), "cinefy_", "cinefy_video_",
         "cinefy_serie_", "cinefy_canal_"])
