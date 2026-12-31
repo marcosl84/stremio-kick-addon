@@ -101,3 +101,35 @@ endpoints da API do Cinefy.
   e entrega ao Stremio, igual ao que já faz com a Kick.
 - As respostas do Cinefy têm cache curto (30s) e `Cache-Control: no-store`
   para não servir link de reprodução vencido.
+
+
+## Navegação: tipo único "Cinefy" com filtro por canal
+
+Desde 31/12/2026 o Cinefy usa um **tipo único fixo** no manifesto, em
+vez de um Tipo por canal (`Cinefy - Coringa` etc. — o Stremio guarda
+Tipos/catálogos na instalação, então canal novo só aparecia
+reinstalando). Catálogos fixos, iguais com qualquer quantidade de
+canais:
+
+- **Canais** (`cinefy_canais`): um card por canal seguido/assinado,
+  montado na hora; o card traz links de descoberta para
+  Todos/Séries/Filmes/Outros já filtrados por aquele canal.
+- **Todos** (`cinefy_vods`), **Séries** (`cinefy_series`),
+  **Filmes** (`cinefy_filmes`) e **Outros** (`cinefy_outros`): filtro
+  de gênero (`extra genre`) com os nomes dos canais como opções.
+  Sem filtro, Todos mistura os canais por recência, com série
+  deduplicada em card (temporadas/episódios como antes).
+
+Canal novo seguido aparece sozinho em **Canais** e no conteúdo após o
+rebuild do cache (10 min), sem reinstalar. Ressalva: as opções do menu
+de gênero vêm do manifesto, então o nome de um canal seguido depois da
+instalação só entra no menu suspenso numa reinstalação — pelo card em
+**Canais** ele é alcançável sem reinstalar, e o endpoint de gênero
+aceita qualquer canal.
+
+**Reverter** para o desenho anterior (um Tipo por canal, com sublistas
+no manifesto): trocar `CINEFY_TIPO_POR_CANAL` para `true` em
+`worker/index.mjs` (ou cadastrar a variável de mesmo nome no Worker),
+publicar e reinstalar o add-on uma vez. O código antigo continua
+inteiro e as rotas antigas (`/catalog/Cinefy - <canal>/...`) respondem
+nos dois desenhos, para instalações em cache não quebrarem.

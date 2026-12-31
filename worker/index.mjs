@@ -38,7 +38,8 @@ const CINEFY_LOGIN_PATH = "/v2/auth/login";
 // todos os criadores, mas eles não aparecem em
 // subsMetadata.subscriptions. A seleção é pelos criadores SEGUIDOS
 // na Cinefy (seguir é gratuito e separado de assinar): seguiu, entra
-// como canal (Tipo "Cinefy - <nome>", Todos + sublistas); deixou de
+// como canal no tipo único "Cinefy" (card em Canais + filtro de
+// gênero); deixou de
 // seguir, some na próxima montagem. Só com Global — sem Global,
 // seguidos não entram (só assinados, que é quem libera reprodução).
 // EXTRA_CREATORS é só fallback documentado: entra apenas se a
@@ -56,6 +57,87 @@ const CINEFY_FOLLOWING_PATHS = [
   "/v2/auth/@me/following?perPage=40",
   "/v1/videos/following?perPage=40"
 ];
+// Desenho da navegação Cinefy (31/12/2026, reversível): tipo ÚNICO
+// fixo "Cinefy" no manifesto, com catálogos fixos Canais / Todos /
+// Séries / Filmes / Outros e filtro de gênero (extra genre) por
+// canal. Canal novo seguido aparece sozinho no catálogo "Canais" e
+// no conteúdo de Todos/Séries/Filmes/Outros (o endpoint de gênero
+// aceita qualquer canal), sem reinstalar o add-on. As opções do
+// menu de gênero vêm do manifesto, então um canal seguido DEPOIS da
+// instalação entra no conteúdo na hora, mas o nome dele só entra no
+// menu suspenso numa reinstalação — pelo card em "Canais" (links de
+// descoberta) ele é alcançável sem reinstalar.
+// REVERTER p/ o desenho anterior (um Tipo "Cinefy - <canal>" por
+// canal, com sublistas no manifesto): trocar a constante abaixo p/
+// true (ou cadastrar a variável CINEFY_TIPO_POR_CANAL=true no
+// Worker), publicar e reinstalar o add-on uma vez. O código antigo
+// continua inteiro abaixo; as rotas antigas respondem nos dois
+// desenhos, p/ instalações em cache não quebrarem na transição.
+const CINEFY_TIPO_POR_CANAL = false;
+function cinefyTipoPorCanal(env) {
+  return CINEFY_TIPO_POR_CANAL ||
+    String(env?.CINEFY_TIPO_POR_CANAL || "").toLowerCase() === "true";
+}
+// Catálogos fixos do tipo único. A ESTRUTURA (ids/nomes/extras) não
+// muda com os canais; só as opções do gênero refletem os seguidos
+// no momento em que o manifesto é montado.
+function cinefyCatalogosFixos(channelNames = []) {
+  const extraGenero = [
+    { name: "genre", isRequired: false, options: channelNames },
+    { name: "search", isRequired: false },
+    { name: "skip", isRequired: false }
+  ];
+  const extra = [
+    { name: "search", isRequired: false },
+    { name: "skip", isRequired: false }
+  ];
+  return [
+    { type: "Cinefy", id: "cinefy_canais", name: "Canais", extra },
+    { type: "Cinefy", id: "cinefy_vods", name: "Todos", extra: extraGenero },
+    { type: "Cinefy", id: "cinefy_series", name: "Séries", extra: extraGenero },
+    { type: "Cinefy", id: "cinefy_filmes", name: "Filmes", extra: extraGenero },
+    { type: "Cinefy", id: "cinefy_outros", name: "Outros", extra: extraGenero }
+  ];
+}
+// Gênero = canal: casa por nome (como vai na opção do manifesto) ou
+// por slug; sem canal correspondente, tenta nome da série (link de
+// gênero da meta). "Todos"/vazio = sem filtro.
+function cinefyGenreMatch(genre, creatorName, creatorSlug, seriesName = "") {
+  const g = String(genre || "").trim();
+  if (!g || /^(todos|all)$/i.test(g)) return true;
+  const slug = seriesSlug(g);
+  return g.toLowerCase() === String(creatorName || "").toLowerCase() ||
+    (slug && slug === creatorSlug) ||
+    g.toLowerCase() === String(seriesName || "").toLowerCase();
+}
+// Card/meta de um canal (catálogo "Canais"): os links de descoberta
+// abrem Todos/Séries/Filmes/Outros já filtrados por este canal — é
+// o caminho dinâmico p/ canal seguido depois da instalação.
+function cinefyChannelMeta(channel, manifestUrl = "") {
+  const links = manifestUrl ? [
+    ["Todos", "cinefy_vods"], ["Séries", "cinefy_series"],
+    ["Filmes", "cinefy_filmes"], ["Outros", "cinefy_outros"]
+  ].map(([label, id]) => ({
+    name: `${label} · ${channel.name}`, category: "genre",
+    url: `stremio:///discover/${encodeURIComponent(manifestUrl)}/Cinefy/${id}?genre=${encodeURIComponent(channel.name)}`
+  })) : undefined;
+  const seriesNames = (channel.series || []).map(x => x.name).filter(Boolean);
+  return {
+    id: `cinefy_canal_${channel.slug}`, type: "Cinefy", name: channel.name,
+    poster: channel.background || channel.poster || undefined,
+    posterShape: channel.background || !channel.poster ? "landscape" : "square",
+    background: channel.background || channel.poster || undefined,
+    description: [
+      `${channel.count || 0} vídeos`,
+      seriesNames.length ? `Séries: ${seriesNames.slice(0, 12).join(", ")}` : "",
+      channel.hasFilmes ? `${channel.filmesCount} em Filmes` : "",
+      channel.hasOther ? `${channel.otherCount} em Outros` : "",
+      "Use os links abaixo (ou o filtro de gênero em Todos/Séries/Filmes/Outros) para ver só este canal, organizado por série."
+    ].filter(Boolean).join(" · "),
+    genres: [channel.name, "Cinefy"],
+    links
+  };
+}
 // Criador extra já resolvido (slug -> creator normalizado), só memória
 // do isolate: evita repaginar /v1/creators/relevant a cada catálogo.
 const extraCreatorCache = new Map();
@@ -2848,7 +2930,7 @@ async function getSubscribedCreators(session, token, fetchImpl) {
   return creators;
 }
 
-async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlugFilter = "", channelSlugFilter = "", catalogKind = "", origin = "", ctx = null, forceRebuild = false) {
+async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlugFilter = "", channelSlugFilter = "", catalogKind = "", origin = "", ctx = null, forceRebuild = false, genreFilter = "", catalogMode = "") {
   const skipCount = Math.max(0, Math.floor(Number(skip) || 0));
   // SWR: cache montado (fresco ou vencido) responde na hora; vencido
   // dispara rebuild em background. Só monta síncrono sem cache nenhum
@@ -2858,12 +2940,12 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
     const cached = cinefyCacheGet(cacheKey);
     if (cached) {
       if (!cinefyCacheFresh(cacheKey)) refreshCinefyCatalog(env, fetchImpl, ctx);
-      return sliceCatalog(cached, search, skipCount, seriesSlugFilter, channelSlugFilter, catalogKind, origin);
+      return sliceCatalog(cached, search, skipCount, seriesSlugFilter, channelSlugFilter, catalogKind, origin, genreFilter, catalogMode);
     }
     if (cinefyCatalogRebuild) {
       await cinefyCatalogRebuild;
       const built = cinefyCacheGet(cacheKey);
-      if (built) return sliceCatalog(built, search, skipCount, seriesSlugFilter, channelSlugFilter, catalogKind, origin);
+      if (built) return sliceCatalog(built, search, skipCount, seriesSlugFilter, channelSlugFilter, catalogKind, origin, genreFilter, catalogMode);
     }
   }
   const session = await ensureCinefySession(env, fetchImpl);
@@ -3138,6 +3220,7 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
     const otherCount = channelEntries.filter(x => x.catalogKind === "outros").length;
     channels.push({ slug: e.creatorSlug, name: e.creatorName,
       type: `Cinefy - ${e.creatorName}`,
+      poster: e.creatorPoster || "", background: e.creatorBackground || "",
       count: channelEntries.length,
       series: channelSeries, filmesCount, hasFilmes: filmesCount > 0,
       otherCount, hasOther: otherCount > 0 });
@@ -3145,14 +3228,31 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
   const full = cinefyCacheSet(cacheKey, { entries, series, channels });
   cinefyCatalogDebug.metas_count = entries.length;
   cinefyCatalogDebug.at = new Date().toISOString();
-  return sliceCatalog(full, search, skipCount, seriesSlugFilter, channelSlugFilter, catalogKind, origin);
+  return sliceCatalog(full, search, skipCount, seriesSlugFilter, channelSlugFilter, catalogKind, origin, genreFilter, catalogMode);
 }
 
 
-function sliceCatalog(catalog, search, skipCount, seriesSlugFilter, channelSlugFilter = "", catalogKind = "", origin = "") {
+function sliceCatalog(catalog, search, skipCount, seriesSlugFilter, channelSlugFilter = "", catalogKind = "", origin = "", genreFilter = "", catalogMode = "") {
   const query = String(search || "").trim().toLowerCase();
+  // Catálogo "Canais" (tipo único): um card por canal seguido/
+  // assinado, montado na hora — canal novo aparece sem reinstalar.
+  if (catalogMode === "canais") {
+    const manifestUrl = origin ? `${origin}/manifest.json` : "";
+    let channels = catalog.channels || [];
+    if (query) channels = channels.filter(c =>
+      c.name.toLowerCase().includes(query) || c.slug.includes(query));
+    return { metas: channels
+      .map(c => cinefyChannelMeta(c, manifestUrl))
+      .slice(skipCount, skipCount + 100) };
+  }
   let entries = catalog.entries || [];
   if (channelSlugFilter) entries = entries.filter(e => e.creatorSlug === channelSlugFilter);
+  // Filtro de gênero = canal (tipo único). Aceita qualquer canal,
+  // mesmo fora das opções gravadas no manifesto na instalação.
+  if (genreFilter) entries = entries.filter(e =>
+    cinefyGenreMatch(genreFilter, e.creatorName, e.creatorSlug, e.seriesName));
+  if (catalogMode === "series")
+    entries = entries.filter(e => e.catalogKind === "serie");
   if (catalogKind === "filmes" || catalogKind === "outros" ||
       seriesSlugFilter === "filmes" || seriesSlugFilter === "outros") {
     const kind = catalogKind === "filmes" || seriesSlugFilter === "filmes"
@@ -3185,13 +3285,22 @@ function sliceCatalog(catalog, search, skipCount, seriesSlugFilter, channelSlugF
   const seenSeries = new Set();
   for (const entry of entries) {
     const queue = seriesQueueFor(entry, catalog.entries || []);
-    if (queue.length < 2) { metas.push(entry.meta); continue; }
+    if (queue.length < 2) {
+      // No tipo único o card de episódio responde type "Cinefy" (o
+      // type do catálogo); nas rotas antigas, "Cinefy - <canal>".
+      metas.push(catalogMode ? { ...entry.meta, type: "Cinefy" } : entry.meta);
+      continue;
+    }
     const id = cinefySeriesId(entry);
     if (seenSeries.has(id)) continue;
     seenSeries.add(id);
     metas.push(seriesPreviewMeta(entry, queue, origin));
   }
-  return { metas: metas.slice(skipCount) };
+  // Catálogos fixos paginam de 100 em 100 (skip do Stremio); rotas
+  // antigas mantêm o comportamento anterior.
+  return { metas: catalogMode
+    ? metas.slice(skipCount, skipCount + 100)
+    : metas.slice(skipCount) };
 }
 function cinefySeriesId(entry) {
   return `cinefy_serie_${entry.creatorSlug}_${entry.catalogSeriesSlug || entry.seriesSlug}`;
@@ -3243,7 +3352,7 @@ function seriesPreviewMeta(entry, queue, origin = "") {
   };
 }
 // Séries p/ manifesto dinâmico (SWR): cache montado — fresco OU
-// vencido — responde na hora com os Tipos por canal; vencido dispara
+// vencido — responde na hora com os canais em cache; vencido dispara
 // rebuild em background. Só monta síncrono se NUNCA montou, com cap
 // generoso e rebuild seguindo em background se estourar (o próximo
 // manifesto já sai completo). Era o bug: cache de 30s + cap de 8s +
@@ -3278,7 +3387,7 @@ async function cinefySeriesForManifest(env, fetchImpl, ctx = null) {
 // outro — o cliente não casava a escolha e voltava p/ a seleção.
 // Série responde type "series" com ID estável cinefy_serie_<canal>_<
 // série>, separado do ID dos episódios (catálogos seguem no Tipo por
-// canal "Cinefy - <canal>"): o cliente ignora videos[]/fila em tipo
+// canal): o cliente ignora videos[]/fila em tipo
 // customizado, e meta series com o ID do episódio faz o cliente de TV
 // auto-selecionar o 1º vídeo. Manifesto declara "series" p/ o cliente
 // chamar meta da série e stream dos episódios nesse type.
@@ -3330,6 +3439,19 @@ function enrichMetaWithQueue(entry, entries, forceSeries = false, origin = "") {
 async function getCinefyMeta(kind, id, env, fetchImpl, requestedType = "", origin = "") {
   const session = await ensureCinefySession(env, fetchImpl);
   if (!cinefyHasAuth(session)) return null;
+  // Card de canal (catálogo "Canais" do tipo único).
+  if (kind === "creator" && String(id).startsWith("canal_")) {
+    let cached = cinefyCacheGet("vods:all");
+    if (!cached?.channels?.length) {
+      try { await getCinefyCatalog(env, fetchImpl); } catch { /* sem cache: 404 */ }
+      cached = cinefyCacheGet("vods:all");
+    }
+    const channel = (cached?.channels || [])
+      .find(c => c.slug === String(id).slice("canal_".length));
+    return channel
+      ? cinefyChannelMeta(channel, origin ? `${origin}/manifest.json` : "")
+      : null;
+  }
   const dynamicType = /^Cinefy - .+/.test(requestedType) ? requestedType : "";
   const forceSeries = requestedType === "series";
   if (kind === "series") {
@@ -3353,7 +3475,14 @@ async function getCinefyMeta(kind, id, env, fetchImpl, requestedType = "", origi
       cached = cinefyCacheGet("vods:all");
     }
     const hit = cached?.entries?.find(e => e.meta.id === `cinefy_video_${id}`);
-    if (hit) return enrichMetaWithQueue(hit, cached.entries, forceSeries, origin);
+    if (hit) {
+      const meta = enrichMetaWithQueue(hit, cached.entries, forceSeries, origin);
+      // Pedido no tipo único: episódio solto responde "Cinefy";
+      // série continua "series"; rota antiga mantém "Cinefy - <canal>".
+      if (requestedType === "Cinefy" && /^Cinefy - /.test(meta.type))
+        meta.type = "Cinefy";
+      return meta;
+    }
     for (const path of [`/v1/video/${encodeURIComponent(id)}`, `/v2/videos/${encodeURIComponent(id)}`]) {
       try {
         const payload = await fetchCinefyJson(path, cinefyAuth(session), fetchImpl);
@@ -3592,10 +3721,10 @@ async function fetchManifestWithCinefy(url, env, fetchImpl, ctx = null) {
   const response = await fetchStaticAsset(url, env, fetchImpl);
   try {
     const manifest = await response.clone().json();
-    manifest.version = "1.13.0";
+    manifest.version = "1.14.0";
     manifest.idPrefixes = Array.from(
       new Set([...(manifest.idPrefixes || []), "cinefy_", "cinefy_video_",
-        "cinefy_serie_"])
+        "cinefy_serie_", "cinefy_canal_"])
     );
     const { series, channels } = await cinefySeriesForManifest(env, fetchImpl, ctx);
     const extra = [
@@ -3608,7 +3737,11 @@ async function fetchManifestWithCinefy(url, env, fetchImpl, ctx = null) {
     // franquia incluídos), depois "Filmes" e "Outros" quando houver.
     // Sem canal em cache, genérico.
     const cinefyCatalogs = [];
-    for (const channel of channels) {
+    if (!cinefyTipoPorCanal(env)) {
+      // Tipo único fixo: estrutura igual com 0, 3 ou 30 canais.
+      cinefyCatalogs.push(...cinefyCatalogosFixos(channels.map(c => c.name)));
+    }
+    for (const channel of cinefyTipoPorCanal(env) ? channels : []) {
       cinefyCatalogs.push({ type: channel.type,
         id: `cinefy_${channel.slug}_todos`, name: "Todos", extra });
       for (const item of (channel.series || [])
@@ -3636,7 +3769,9 @@ async function fetchManifestWithCinefy(url, env, fetchImpl, ctx = null) {
     // "series" — os cards de série vivem dentro deles.
     manifest.types = Array.from(new Set([
       ...baseTypes, "live", "series",
-      ...(channels.length ? channels.map(c => c.type) : ["Cinefy"])
+      ...(cinefyTipoPorCanal(env)
+        ? (channels.length ? channels.map(c => c.type) : ["Cinefy"])
+        : ["Cinefy"])
     ]));
     manifest.catalogs = [
       ...(manifest.catalogs || []).filter(catalog =>
@@ -3696,8 +3831,17 @@ function parseCinefyCatalogRoute(pathname) {
   if (!isCinefyType(type) || !id.startsWith("cinefy_")) return null;
   let m;
   if (id === "cinefy_vods" || id === "cinefy_live") {
-    return { extras: match[3] || "", seriesSlug: "", channelSlug: "", kind: "" };
+    return { extras: match[3] || "", seriesSlug: "", channelSlug: "", kind: "", mode: "todos" };
   }
+  // Catálogos fixos do tipo único (filtro de gênero = canal).
+  if (id === "cinefy_canais")
+    return { extras: match[3] || "", seriesSlug: "", channelSlug: "", kind: "", mode: "canais" };
+  if (id === "cinefy_series")
+    return { extras: match[3] || "", seriesSlug: "", channelSlug: "", kind: "", mode: "series" };
+  if (id === "cinefy_filmes")
+    return { extras: match[3] || "", seriesSlug: "filmes", channelSlug: "", kind: "filmes", mode: "filmes" };
+  if (id === "cinefy_outros")
+    return { extras: match[3] || "", seriesSlug: "outros", channelSlug: "", kind: "outros", mode: "outros" };
   if ((m = id.match(/^cinefy_(.+)_todos$/))) {
     return { extras: match[3] || "", seriesSlug: "", channelSlug: m[1], kind: "todos" };
   }
@@ -3802,12 +3946,14 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch, ctx = 
     // /search=texto&skip=100.json (query string também aceita).
     const extras = new URLSearchParams(cinefyCatalogRoute.extras || "");
     const search = extras.get("search") || url.searchParams.get("search") || "";
+    const genre = extras.get("genre") || url.searchParams.get("genre") || "";
     const skip = Number(extras.get("skip") ?? url.searchParams.get("skip")) || 0;
     try {
       const body = await getCinefyCatalog(env, fetchImpl, search, skip,
         cinefyCatalogRoute.seriesSlug.toLowerCase(),
         cinefyCatalogRoute.channelSlug.toLowerCase(),
-        cinefyCatalogRoute.kind, url.origin, ctx);
+        cinefyCatalogRoute.kind, url.origin, ctx, false,
+        genre, cinefyCatalogRoute.mode || "");
       return jsonResponse(body, 200, { "Cache-Control": "no-store, max-age=0" });
     } catch (error) {
       console.error("Cinefy catalog failed:", error.message);

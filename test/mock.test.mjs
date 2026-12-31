@@ -114,43 +114,67 @@ const req = path => new Request(`https://addon.example${path}`);
 // Manifesto: versão nova, type series, prefixo da série
 let r = await handleRequest(req("/manifest.json"), env, mockFetch);
 let manifest = await r.json();
-assert.equal(manifest.version, "1.13.0");
+assert.equal(manifest.version, "1.14.0");
 // Listagem paralelizada: Coringa e gabepeixe buscados ao mesmo tempo
 assert.ok(maxListingInFlight >= 2, `concorrência=${maxListingInFlight}`);
-assert.ok(manifest.types.includes("series") && manifest.types.includes("Cinefy - Coringa"));
+// Tipo ÚNICO fixo "Cinefy": nenhum Tipo por canal no manifesto,
+// catálogos fixos Canais/Todos/Séries/Filmes/Outros e filtro de
+// gênero com os canais seguidos/assinados como opções.
+assert.ok(manifest.types.includes("series") && manifest.types.includes("Cinefy"));
+assert.ok(!manifest.types.some(t => t.startsWith("Cinefy - ")));
 assert.ok(manifest.idPrefixes.includes("cinefy_serie_"));
-assert.ok(manifest.catalogs.some(c => c.id === "cinefy_coringa_serie_naruto"));
-// Criador extra do Global: Tipo próprio + Todos + sublistas por série
-assert.ok(manifest.types.includes("Cinefy - Gabepeixe"));
-assert.ok(manifest.catalogs.some(c => c.type === "Cinefy - Gabepeixe" && c.id === "cinefy_gabepeixe_todos" && c.name === "Todos"));
-assert.ok(manifest.catalogs.some(c => c.type === "Cinefy - Gabepeixe" && c.id === "cinefy_gabepeixe_serie_gta-vi"));
-// Organização dinâmica — canal de filmes: filme solto NÃO vira
-// sublista; vai p/ "Filmes". Avulso vai p/ "Outros". Teto de 20
-// sublistas de série por canal (25 séries geradas + GTA + Nanatsu).
-const gabeCatalogs = manifest.catalogs.filter(c => c.type === "Cinefy - Gabepeixe");
-assert.equal(gabeCatalogs[0].name, "Todos");
-assert.ok(gabeCatalogs.some(c => c.id === "cinefy_gabepeixe_filmes" && c.name === "Filmes"));
-assert.ok(gabeCatalogs.some(c => c.id === "cinefy_gabepeixe_outros" && c.name === "Outros"));
-assert.ok(!gabeCatalogs.some(c => /homem-nas-trevas|circulo-de-fogo|pe-grande|capita-marvel/.test(c.id)));
-assert.equal(gabeCatalogs.filter(c => c.id.includes("_serie_")).length, 34);
-assert.equal(gabeCatalogs.length, 37); // Todos + 34 séries + Filmes + Outros
-// Canal de séries: fillers/especiais/filme da franquia continuam
-// sublista; avulso genérico vai p/ "Outros", sem sublista "Coringa"
-// e sem catálogo "Filmes" (o filme do Naruto é da franquia).
-const coringaCatalogs = manifest.catalogs.filter(c => c.type === "Cinefy - Coringa");
-assert.equal(coringaCatalogs[0].name, "Todos");
-for (const id of ["cinefy_coringa_serie_naruto", "cinefy_coringa_serie_one-piece",
-                  "cinefy_coringa_serie_fillers-101-a-106",
-                  "cinefy_coringa_serie_rock-lee-vs-gaara",
-                  "cinefy_coringa_serie_the-last-naruto-o-filme",
-                  "cinefy_coringa_outros"])
-  assert.ok(coringaCatalogs.some(c => c.id === id), id);
-assert.ok(!coringaCatalogs.some(c => c.id === "cinefy_coringa_serie_coringa"));
-assert.ok(!coringaCatalogs.some(c => c.id === "cinefy_coringa_filmes"));
+assert.ok(manifest.idPrefixes.includes("cinefy_canal_"));
+const cinefyCatalogs = manifest.catalogs.filter(c => c.type === "Cinefy");
+assert.deepEqual(cinefyCatalogs.map(c => [c.id, c.name]), [
+  ["cinefy_canais", "Canais"], ["cinefy_vods", "Todos"],
+  ["cinefy_series", "Séries"], ["cinefy_filmes", "Filmes"],
+  ["cinefy_outros", "Outros"]]);
+for (const c of cinefyCatalogs.slice(1)) {
+  const genre = c.extra.find(e => e.name === "genre");
+  assert.ok(genre && !genre.isRequired, c.id);
+  assert.deepEqual([...genre.options].sort(),
+    ["Coringa", "Gabepeixe", "Marcelo CINEMA"], c.id);
+}
+// Catálogo "Canais": um card por canal, com links de descoberta
+// já filtrados por gênero (caminho dinâmico p/ canal novo).
+r = await handleRequest(req("/catalog/Cinefy/cinefy_canais.json"), env, mockFetch);
+let metas = (await r.json()).metas;
+assert.deepEqual(metas.map(m => m.id).sort(),
+  ["cinefy_canal_coringa", "cinefy_canal_gabepeixe", "cinefy_canal_marcelocinema"]);
+r = await handleRequest(req("/meta/Cinefy/cinefy_canal_gabepeixe.json"), env, mockFetch);
+const canalMeta = (await r.json()).meta;
+assert.equal(canalMeta.name, "Gabepeixe");
+assert.ok(canalMeta.links.some(l => l.url.includes("/Cinefy/cinefy_vods?genre=Gabepeixe")));
+// Sem filtro: Todos mistura os canais por recência, séries
+// deduplicadas em card; episódio solto responde type "Cinefy".
+r = await handleRequest(req("/catalog/Cinefy/cinefy_vods.json"), env, mockFetch);
+metas = (await r.json()).metas;
+assert.ok(metas.some(m => m.id === "cinefy_serie_coringa_naruto"));
+assert.ok(metas.some(m => m.id === "cinefy_serie_gabepeixe_gta-vi"));
+assert.ok(metas.filter(m => m.id.startsWith("cinefy_video_"))
+  .every(m => m.type === "Cinefy"));
+// Filtro de gênero por canal: só o canal escolhido, organizado.
+// Séries do gabepeixe: 34 sublistas de série de verdade (25
+// geradas + GTA/Nanatsu/Mentalista/Cães/Arkanis/QSMP2/Homem-Aranha/
+// Harry Potter/Cortes) como cards, sem filme/avulso misturado.
+r = await handleRequest(req("/catalog/Cinefy/cinefy_series/genre=Gabepeixe.json"), env, mockFetch);
+metas = (await r.json()).metas;
+assert.equal(metas.length, 34);
+assert.ok(metas.some(m => m.id === "cinefy_serie_gabepeixe_gta-vi"));
+assert.ok(!metas.some(m => m.id === "cinefy_video_g3"));
+r = await handleRequest(req("/catalog/Cinefy/cinefy_filmes/genre=Gabepeixe.json"), env, mockFetch);
+assert.deepEqual((await r.json()).metas.map(m => m.id),
+  ["cinefy_video_cm1", "cinefy_video_g5", "cinefy_video_g3"]);
+r = await handleRequest(req("/catalog/Cinefy/cinefy_outros/genre=Coringa.json"), env, mockFetch);
+assert.deepEqual((await r.json()).metas.map(m => m.id), ["cinefy_video_x1"]);
+// Gênero também casa por slug e aceita canal fora das opções do
+// manifesto (seguido depois da instalação).
+r = await handleRequest(req("/catalog/Cinefy/cinefy_vods/genre=marcelocinema.json"), env, mockFetch);
+assert.ok((await r.json()).metas.some(m => m.id === "cinefy_serie_marcelocinema_ben-10"));
 
 // Sublista Naruto: UM card de série, ID estável, sem defaultVideoId
 r = await handleRequest(req("/catalog/Cinefy%20-%20Coringa/cinefy_coringa_serie_naruto.json"), env, mockFetch);
-let metas = (await r.json()).metas;
+metas = (await r.json()).metas;
 assert.equal(metas.length, 1);
 assert.equal(metas[0].id, "cinefy_serie_coringa_naruto");
 assert.equal(metas[0].type, "series");
@@ -314,8 +338,9 @@ for (const [serie, name, ids, seasons] of [
 // Marcelo CINEMA: Ben 10 (clássico/Força/Supremacia) numa sublista
 // única com temporadas continuadas; anime T/EP agrupa; franquia de
 // filme sem marcador "FILME" agrupa; tierlist fica solta.
-assert.ok(manifest.types.includes("Cinefy - Marcelo CINEMA"));
-assert.ok(manifest.catalogs.some(c => c.id === "cinefy_marcelocinema_serie_ben-10" && c.name === "Ben 10"));
+assert.ok(!manifest.types.some(t => t.includes("Marcelo")));
+r = await handleRequest(req("/catalog/Cinefy/cinefy_series/genre=Marcelo%20CINEMA.json"), env, mockFetch);
+assert.ok((await r.json()).metas.some(m => m.id === "cinefy_serie_marcelocinema_ben-10" && m.name === "Ben 10"));
 for (const [serie, name, ids, seasons] of [
   ["ben-10", "Ben 10", ["b1", "b2", "b3", "b4", "b5", "b6"], [1, 2, 3, 4, 5, 6]],
   ["mob-psycho-100", "Mob Psycho 100", ["mp1", "mp2"], [1, 2]],
@@ -346,11 +371,11 @@ hangListing = true;
   r = await handleRequest(req("/manifest.json"), env, mockFetch, ctx);
   manifest = await r.json();
   assert.ok(realNow() - started < 2000, "manifesto stale não pode esperar rebuild");
-  assert.ok(manifest.types.includes("Cinefy - Coringa"));
-  assert.ok(manifest.types.includes("Cinefy - Gabepeixe"));
-  assert.ok(manifest.catalogs.some(c => c.id === "cinefy_coringa_todos"));
-  assert.ok(manifest.catalogs.some(c => c.id === "cinefy_gabepeixe_todos"));
-  assert.ok(!manifest.catalogs.some(c => c.id === "cinefy_vods"));
+  assert.ok(manifest.types.includes("Cinefy"));
+  assert.ok(!manifest.types.some(t => t.startsWith("Cinefy - ")));
+  assert.deepEqual(manifest.catalogs.filter(c => c.type === "Cinefy")
+    .map(c => c.id),
+    ["cinefy_canais", "cinefy_vods", "cinefy_series", "cinefy_filmes", "cinefy_outros"]);
   assert.ok(waitUntilPromise, "rebuild em background via waitUntil");
   Date.now = realNow;
 }

@@ -55,14 +55,19 @@ const req = p => new Request(`https://addon.example${p}`);
 
 let r = await handleRequest(req("/manifest.json"), env, mockFetch);
 const manifest = await r.json();
-const catalogs = manifest.catalogs.filter(c =>
-  c.type.toLowerCase() === "cinefy - gabepeixe");
-// Todas as séries no manifesto (25 geradas + padrões), sem teto de 20
+// Tipo único fixo: manifesto não tem Tipo/catálogo por canal;
+// as séries aparecem no catálogo "Séries" filtrado pelo canal.
+assert.ok(manifest.types.includes("Cinefy"));
+assert.ok(!manifest.types.some(t => t.startsWith("Cinefy - ")));
+assert.deepEqual(manifest.catalogs.filter(c => c.type === "Cinefy")
+  .map(c => c.id),
+  ["cinefy_canais", "cinefy_vods", "cinefy_series", "cinefy_filmes", "cinefy_outros"]);
+r = await handleRequest(req("/catalog/Cinefy/cinefy_series/genre=Gabepeixe.json"), env, mockFetch);
+const seriesMetas = (await r.json()).metas;
 for (const slug of ["serie-alpha", "serie-beta", "serie-gama", "serie-delta",
                     "serie-epsilon", "serie-zeta", "serie-kapa", "franquia-omega",
                     "serie-teste-01", "serie-teste-25"])
-  assert.ok(catalogs.some(c => c.id === `cinefy_gabepeixe_serie_${slug}`), slug);
-assert.ok(catalogs.some(c => c.id === "cinefy_gabepeixe_filmes"));
+  assert.ok(seriesMetas.some(m => m.id === `cinefy_serie_gabepeixe_${slug}`), slug);
 
 // Paginação completa: os 450 vídeos entraram (health conta os brutos)
 r = await handleRequest(req("/health"), env, mockFetch);
@@ -84,6 +89,7 @@ for (const [slug, count, seasons] of [
   assert.deepEqual(meta.videos.map(x => x.season), seasons, slug);
 }
 // Filme só pela tag vai p/ Filmes, não p/ Outros
+// Rota antiga por canal continua respondendo (compatibilidade)
 r = await handleRequest(req("/catalog/Cinefy%20-%20Gabepeixe/cinefy_gabepeixe_filmes.json"), env, mockFetch);
 assert.deepEqual((await r.json()).metas.map(m => m.name), ["UM FILME QUALQUER SOLTO"]);
 
