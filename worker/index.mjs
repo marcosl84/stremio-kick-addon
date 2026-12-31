@@ -16,6 +16,17 @@ const CINEFY_MAX_LISTING_CALLS = 80;
 const CINEFY_SESSION_VALID_MS = 5 * 60_000;
 const CINEFY_LOGIN_COOLDOWN_MS = 5 * 60_000;
 const CINEFY_LOGIN_PATH = "/v2/auth/login";
+// Criadores extras além da lista de assinaturas: a assinatura GLOBAL
+// libera todos os criadores, mas eles não aparecem em
+// subsMetadata.subscriptions. Quem está aqui entra no catálogo como
+// canal assinado (Tipo "Cinefy - <nome>", Todos + sublistas por
+// série), desde que a conta tenha Global (hasGlobal ou assinatura
+// type GLOBAL). Sem Global, ou se a resolução falhar, degrada p/
+// vazio sem quebrar os canais assinados.
+const EXTRA_CREATORS = ["gabepeixe"];
+// Criador extra já resolvido (slug -> creator normalizado), só memória
+// do isolate: evita repaginar /v1/creators/relevant a cada catálogo.
+const extraCreatorCache = new Map();
 // session do login é um OBJETO com os campos de plataforma: com session
 // como string, a API respondeu 422 com validation fields
 // ["session.platform","session.platformLang","session.platformTimeZone",
@@ -46,7 +57,7 @@ let cinefyCatalogDebug = {
   user_keys: null, subs_metadata_keys: null, creator_id_is_uuid: null,
   raw_counts: {}, payload_keys: null, video_keys: null,
   dropped_live_count: 0, dropped_normalize_count: 0, dropped_duplicate_count: 0,
-  creator_id_fields: null
+  creator_id_fields: null, extra_creators_count: null
 };
 // Diagnóstico seguro da última validação GET /v2/auth/@me: status, NOMES de
 // campos da resposta (topo + 1 nível em data/user) e erro curto redigido.
@@ -1935,7 +1946,7 @@ function normalizeCreator(input) {
     username,
     name,
     poster: avatarUrl(creator.avatar || creator.avatarUrl || creator.image ||
-      creator.logo || input.avatar),
+      creator.logo || creator.poster || input.avatar || input.poster),
     background: bannerUrl(creator.banner || creator.background || input.banner),
     description: text(creator.description || input.description, "Canal Cinefy")
   };
@@ -2185,6 +2196,47 @@ function videoMeta(video) {
   };
 }
 
+// Conta com Global? hasGlobal em subsMetadata ou alguma assinatura
+// type GLOBAL (contratada por um canal, libera todos os criadores).
+function cinefyHasGlobal(user, subs) {
+  if (user?.subsMetadata?.hasGlobal === true) return true;
+  return asArray(subs).some(sub =>
+    String(sub?.type || "").toUpperCase().includes("GLOBAL"));
+}
+// Resolve um criador pelo slug na lista pública de criadores
+// (GET /v1/creators/relevant?perPage=40&page=N — não há endpoint por
+// slug; gabepeixe está na 1ª página). Pagina com teto e cacheia o
+// acerto. Qualquer falha retorna null: extra some, assinados ficam.
+async function resolveExtraCreator(slug, token, fetchImpl) {
+  const key = String(slug || "").trim().toLowerCase();
+  if (!key) return null;
+  if (extraCreatorCache.has(key)) return extraCreatorCache.get(key);
+  try {
+    for (let page = 1; page <= 5; page += 1) {
+      const payload = await fetchCinefyJson(
+        `/v1/creators/relevant?perPage=40&page=${page}`, token, fetchImpl);
+      const items = asArray(payload);
+      const hit = items.find(item =>
+        String(item?.slug || "").toLowerCase() === key ||
+        String(item?.username || "").toLowerCase() === key);
+      if (hit) {
+        const creator = normalizeCreator(hit);
+        if (!creator) return null;
+        // displayName pode vir minúsculo ("gabepeixe"): Tipo fica
+        // "Cinefy - Gabepeixe", como pedido.
+        creator.name = creator.name.charAt(0).toUpperCase() + creator.name.slice(1);
+        extraCreatorCache.set(key, creator);
+        return creator;
+      }
+      const totalPages = Number(payload?.totalPage || payload?.totalPages || 0);
+      if (!items.length || (totalPages && page >= totalPages)) break;
+    }
+  } catch (error) {
+    console.warn("Cinefy extra creator failed:", error.message);
+  }
+  return null;
+}
+
 async function getSubscribedCreators(session, token, fetchImpl) {
   const creators = [];
   const seen = new Set();
@@ -2194,10 +2246,12 @@ async function getSubscribedCreators(session, token, fetchImpl) {
     const key = (creator.id || creator.slug || creator.name).toLowerCase();
     if (!seen.has(key)) { seen.add(key); creators.push(creator); }
   };
+  let hasGlobal = false;
   try {
     const me = session.me || await cinefyValidate(token, fetchImpl);
     const user = me?.user || me?.data?.user || me?.data || me;
     const subs = asArray(user?.subsMetadata?.subscriptions || user?.subscriptions);
+    hasGlobal = cinefyHasGlobal(user, subs);
     // Sem subscriptions: registra só NOMES de campos p/ achar onde vêm.
     cinefyCatalogDebug.user_keys = user && typeof user === "object"
       ? Object.keys(user).map(safeKeyName).filter(Boolean).slice(0, 40) : null;
@@ -2216,6 +2270,20 @@ async function getSubscribedCreators(session, token, fetchImpl) {
   } catch (error) {
     cinefyCatalogDebug.last_error_status = error.status || null;
     console.warn("Cinefy subscriptions failed:", error.message);
+  }
+  // Criadores extras (Global): mesmo pipeline dos assinados. Dedupe
+  // por id/slug/nome no push; sem Global nem entram.
+  if (hasGlobal) {
+    let added = 0;
+    for (const slug of EXTRA_CREATORS) {
+      const before = creators.length;
+      const extra = await resolveExtraCreator(slug, token, fetchImpl);
+      if (extra) push(extra);
+      if (creators.length > before) added += 1;
+    }
+    cinefyCatalogDebug.extra_creators_count = added;
+  } else {
+    cinefyCatalogDebug.extra_creators_count = 0;
   }
   if (!creators.length) {
     try {
@@ -2243,7 +2311,7 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
       user_keys: null, subs_metadata_keys: null, creator_id_is_uuid: null,
       raw_counts: {}, payload_keys: null, video_keys: null,
       dropped_live_count: 0, dropped_normalize_count: 0, dropped_duplicate_count: 0,
-      creator_id_fields: null
+      creator_id_fields: null, extra_creators_count: null
     };
     return { metas: [] };
   }
@@ -2262,7 +2330,7 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
     user_keys: null, subs_metadata_keys: null, creator_id_is_uuid: null,
     raw_counts: {}, payload_keys: null, video_keys: null,
     dropped_live_count: 0, dropped_normalize_count: 0, dropped_duplicate_count: 0,
-    creator_id_fields: null
+    creator_id_fields: null, extra_creators_count: null
   };
   const creators = await getSubscribedCreators(session, token, fetchImpl);
   const videos = [];
@@ -2898,7 +2966,7 @@ async function fetchManifestWithCinefy(url, env, fetchImpl) {
   const response = await fetchStaticAsset(url, env, fetchImpl);
   try {
     const manifest = await response.clone().json();
-    manifest.version = "1.10.0";
+    manifest.version = "1.11.0";
     manifest.idPrefixes = Array.from(
       new Set([...(manifest.idPrefixes || []), "cinefy_", "cinefy_video_",
         "cinefy_serie_"])
