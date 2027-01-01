@@ -73,7 +73,9 @@ const CINEFY_FOLLOWING_PATHS = [
 // Worker), publicar e reinstalar o add-on uma vez. O código antigo
 // continua inteiro abaixo; as rotas antigas respondem nos dois
 // desenhos, p/ instalações em cache não quebrarem na transição.
-const CINEFY_TIPO_POR_CANAL = false;
+// 01/01/2027: volta p/ o desenho de ontem (um Tipo por canal) a
+// pedido de Luciano — filtro de gênero do tipo único não abria.
+const CINEFY_TIPO_POR_CANAL = true;
 function cinefyTipoPorCanal(env) {
   return CINEFY_TIPO_POR_CANAL ||
     String(env?.CINEFY_TIPO_POR_CANAL || "").toLowerCase() === "true";
