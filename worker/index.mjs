@@ -83,7 +83,10 @@ function cinefyTipoPorCanal(env) {
 // no momento em que o manifesto é montado.
 function cinefyCatalogosFixos(channelNames = []) {
   const extraGenero = [
-    { name: "genre", isRequired: false, options: channelNames },
+    // optionsLimit: sem ele o cliente não abre o seletor de gênero
+    // (filtro por criador não abria na tela, 01/01/2027).
+    { name: "genre", isRequired: false, options: channelNames,
+      optionsLimit: 1 },
     { name: "search", isRequired: false },
     { name: "skip", isRequired: false }
   ];
@@ -3802,7 +3805,7 @@ async function fetchManifestWithCinefy(url, env, fetchImpl, ctx = null) {
   const response = await fetchStaticAsset(url, env, fetchImpl);
   try {
     const manifest = await response.clone().json();
-    manifest.version = "1.14.9";
+    manifest.version = "1.14.10";
     manifest.idPrefixes = Array.from(
       new Set([...(manifest.idPrefixes || []), "cinefy_", "cinefy_video_",
         "cinefy_serie_", "cinefy_canal_"])
