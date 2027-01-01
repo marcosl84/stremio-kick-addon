@@ -3075,9 +3075,14 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
   // header pode quebrar a consulta); nas seguintes usa só a via que
   // funcionou. Retorna { items, pushed, total, pages, auth } ou null.
   const fetchListingPage = async (label, path, creator, preferredAuth) => {
+    // Página >1: retry 2x na mesma via — a API falha páginas de
+    // forma intermitente e uma falha só já truncava a série
+    // (Naruto clássico oscilando 44<->4 em 31/12/2026).
     const attempts = preferredAuth === undefined
       ? [["", token], [":public", ""]]
-      : [[preferredAuth ? "" : ":public", preferredAuth]];
+      : [[preferredAuth ? "" : ":public", preferredAuth],
+         [preferredAuth ? "" : ":public", preferredAuth],
+         [preferredAuth ? "" : ":public", preferredAuth]];
     let lastStatus = null;
     for (const [suffix, auth] of attempts) {
       if (callsLeft <= 0) break;
@@ -3146,7 +3151,12 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
       const results = await mapLimit(rest, CINEFY_LISTING_CONCURRENCY, page =>
         (callsLeft <= 0 || authBlocked) ? null
           : fetchListingPage(label, `${basePath}${separator}page=${page}`, creator, first.auth));
-      for (const result of results) if (result) pushedTotal += result.pushed;
+      for (const result of results) {
+        if (result) pushedTotal += result.pushed;
+        // Página conhecida que não veio (falhou após retries):
+        // montagem parcial — marca p/ guarda do cache segurar.
+        else cinefyCatalogDebug.listing_truncated += 1;
+      }
       return pushedTotal;
     }
     let rawTotal = first.items;
@@ -3154,7 +3164,7 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
       if (callsLeft <= 0 || authBlocked) break;
       const result = await fetchListingPage(
         label, `${basePath}${separator}page=${page}`, creator, first.auth);
-      if (!result) break;
+      if (!result) { cinefyCatalogDebug.listing_truncated += 1; break; }
       pushedTotal += result.pushed;
       rawTotal += result.items;
       if (result.items < CINEFY_VIDEOS_PER_PAGE) break;
@@ -3280,8 +3290,7 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
   // app por minutos (ex.: Naruto clássico, 31/12/2026). Sem cache
   // anterior, serve o parcial mesmo — melhor que nada.
   const previous = cinefyCacheGet(cacheKey);
-  if (cinefyCatalogDebug.listing_truncated > 0 && previous?.entries?.length &&
-      entries.length < previous.entries.length) {
+  if (cinefyCatalogDebug.listing_truncated > 0 && previous?.entries?.length) {
     cinefyCatalogDebug.reason = "montagem_parcial_mantido_cache_anterior";
     return sliceCatalog(previous, search, skipCount, seriesSlugFilter,
       channelSlugFilter, catalogKind, origin, genreFilter, catalogMode);
@@ -3783,7 +3792,7 @@ async function fetchManifestWithCinefy(url, env, fetchImpl, ctx = null) {
   const response = await fetchStaticAsset(url, env, fetchImpl);
   try {
     const manifest = await response.clone().json();
-    manifest.version = "1.14.7";
+    manifest.version = "1.14.8";
     manifest.idPrefixes = Array.from(
       new Set([...(manifest.idPrefixes || []), "cinefy_", "cinefy_video_",
         "cinefy_serie_", "cinefy_canal_"])
