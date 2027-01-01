@@ -3295,6 +3295,16 @@ async function getCinefyCatalog(env, fetchImpl, search = "", skip = 0, seriesSlu
     return sliceCatalog(previous, search, skipCount, seriesSlugFilter,
       channelSlugFilter, catalogKind, origin, genreFilter, catalogMode);
   }
+  // Primeira montagem do isolate parcial (sem cache completo
+  // anterior): NÃO grava como cache oficial — gravar congelava o
+  // parcial por 10 min (Naruto T1 com 4 eps, 01/01/2027). Serve o
+  // parcial nesta resposta e deixa a próxima consulta remontar.
+  if (cinefyCatalogDebug.listing_truncated > 0) {
+    cinefyCatalogDebug.reason = "montagem_parcial_sem_cache_nao_gravada";
+    return sliceCatalog({ entries, series, channels }, search, skipCount,
+      seriesSlugFilter, channelSlugFilter, catalogKind, origin,
+      genreFilter, catalogMode);
+  }
   const full = cinefyCacheSet(cacheKey, { entries, series, channels });
   cinefyCatalogDebug.metas_count = entries.length;
   cinefyCatalogDebug.at = new Date().toISOString();
@@ -3792,7 +3802,7 @@ async function fetchManifestWithCinefy(url, env, fetchImpl, ctx = null) {
   const response = await fetchStaticAsset(url, env, fetchImpl);
   try {
     const manifest = await response.clone().json();
-    manifest.version = "1.14.8";
+    manifest.version = "1.14.9";
     manifest.idPrefixes = Array.from(
       new Set([...(manifest.idPrefixes || []), "cinefy_", "cinefy_video_",
         "cinefy_serie_", "cinefy_canal_"])
